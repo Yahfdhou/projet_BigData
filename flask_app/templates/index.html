@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <title>Amazon Reviews Dashboard</title>
+    <style>
+        body { background: #1a1a2e; color: white; font-family: Arial, sans-serif; margin: 0; padding: 20px; }
+        h1 { color: #f0a500; text-align: center; margin-bottom: 30px; }
+        #stats { display: flex; gap: 20px; margin-bottom: 30px; flex-wrap: wrap; justify-content: center; }
+        .stat-box { background: #16213e; border-radius: 10px; padding: 20px 35px; text-align: center; min-width: 150px; }
+        .stat-box .number { font-size: 40px; font-weight: bold; color: #f0a500; }
+        .stat-box .label  { font-size: 14px; color: #aaa; margin-top: 5px; }
+        .nav-cards { display: flex; gap: 20px; justify-content: center; flex-wrap: wrap; }
+        .nav-card { background: #16213e; border-radius: 15px; padding: 30px; text-align: center; text-decoration: none; color: white; width: 200px; transition: transform 0.2s; }
+        .nav-card:hover { transform: scale(1.05); background: #0f3460; }
+        .nav-card .icon { font-size: 50px; margin-bottom: 15px; }
+        .nav-card h3 { color: #f0a500; margin: 0 0 10px 0; }
+        .nav-card p { color: #aaa; font-size: 13px; margin: 0; }
+        .accuracy { background: #16213e; border-radius: 10px; padding: 20px; margin-bottom: 30px; text-align: center; }
+        .accuracy .score { font-size: 60px; font-weight: bold; color: #2ecc71; }
+    </style>
+</head>
+<body>
+    <h1>🛒 Amazon Reviews — Analyse de Sentiment</h1>
+
+    <div class="accuracy">
+        <div>Précision du modèle (LogisticRegression)</div>
+        <div class="score">83.6%</div>
+    </div>
+
+    <div id="stats">
+        <div class="stat-box"><div class="number" id="total">-</div><div class="label">📦 Reviews analysées</div></div>
+        <div class="stat-box"><div class="number" style="color:#2ecc71" id="pos">-</div><div class="label">😊 Positifs</div></div>
+        <div class="stat-box"><div class="number" style="color:#f39c12" id="neu">-</div><div class="label">😐 Neutres</div></div>
+        <div class="stat-box"><div class="number" style="color:#e74c3c" id="neg">-</div><div class="label">😡 Négatifs</div></div>
+        <div class="stat-box"><div class="number" style="color:#3498db" id="streaming">-</div><div class="label">⚡ Streaming</div></div>
+    </div>
+
+    <div class="nav-cards">
+        <a href="/offline" class="nav-card">
+            <div class="icon">📊</div>
+            <h3>Offline</h3>
+            <p>Résultats du jeu de test avec distribution des sentiments</p>
+        </a>
+        <a href="/online" class="nav-card">
+            <div class="icon">⚡</div>
+            <h3>Online</h3>
+            <p>Flux temps réel des prédictions Kafka → Spark → MongoDB</p>
+        </a>
+    </div>
+
+    <script>
+        fetch('/api/stats')
+            .then(r => r.json())
+            .then(data => {
+                document.getElementById('total').textContent     = data.total     || 0;
+                document.getElementById('pos').textContent       = data.positifs  || 0;
+                document.getElementById('neu').textContent       = data.neutres   || 0;
+                document.getElementById('neg').textContent       = data.negatifs  || 0;
+                document.getElementById('streaming').textContent = data.streaming || 0;
+            });
+    </script>
+</body>
+</html>

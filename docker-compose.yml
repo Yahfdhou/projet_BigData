@@ -1,0 +1,194 @@
+version: '3.8'
+
+services:
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    container_name: kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9093:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+  mongodb:
+    image: mongo:6.0
+    container_name: mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+      - ./mongodb/init.js:/docker-entrypoint-initdb.d/init.js
+    environment:
+      MONGO_INITDB_DATABASE: amazon_reviews
+
+  spark:
+    build: ./spark
+    container_name: spark
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    environment:
+      SPARK_MODE: master
+      SPARK_RPC_AUTHENTICATION_ENABLED: "no"
+      SPARK_RPC_ENCRYPTION_ENABLED: "no"
+    ports:
+      - "8082:8080"      # Changé en 8082 pour éviter conflit
+      - "7077:7077"
+    volumes:
+      - ./spark:/app
+      - ./data:/data
+      - ./models:/models
+      - ./kafka:/kafka
+
+  spark-worker:
+    build: ./spark
+    container_name: spark-worker
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark:7077
+    depends_on:
+      - spark
+    environment:
+      SPARK_MASTER_URL: spark://spark:7077
+      SPARK_WORKER_MEMORY: 2G
+      SPARK_WORKER_CORES: 2
+    volumes:
+      - ./spark:/app
+      - ./data:/data
+      - ./models:/models
+      - ./kafka:/kafka
+
+  flask_app:
+    build: ./flask_app
+    container_name: flask_app
+    depends_on:
+      - mongodb
+      - kafka
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./flask_app:/app
+      - ./models:/models
+    environment:
+      MONGO_URI: mongodb://mongodb:27017/amazon_reviews
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+
+  # ==================== SERVICES AIRFLOW ====================
+
+    
+
+  postgres:
+    image: postgres:14
+    container_name: airflow_postgres
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  # Airflow Webserver
+  airflow-webserver:
+    build: .                      # ← Important : utilise ton Dockerfile
+    container_name: airflow_webserver
+    depends_on:
+      - postgres
+      - kafka
+      - mongodb
+      - spark
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      AIRFLOW__WEBSERVER__SECRET_KEY: amazon_reviews_secret_key
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      MONGO_URI: mongodb://mongodb:27017/amazon_reviews
+      SPARK_MASTER: spark://spark:7077
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/plugins:/opt/airflow/plugins
+      - ./data:/data
+      - ./models:/models
+      - ./spark:/spark_scripts
+      - ./kafka:/kafka_scripts
+    ports:
+      - "8083:8080"
+    command: >
+      bash -c "
+        airflow db migrate &&
+        airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@amazon-reviews.com || true &&
+        airflow webserver
+      "
+    restart: unless-stopped
+
+  # Airflow Scheduler
+  airflow-scheduler:
+    build: .                      # ← Important
+    container_name: airflow_scheduler
+    depends_on:
+      - airflow-webserver
+      - postgres
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      MONGO_URI: mongodb://mongodb:27017/amazon_reviews
+      SPARK_MASTER: spark://spark:7077
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/plugins:/opt/airflow/plugins
+      - ./data:/data
+      - ./models:/models
+      - ./spark:/spark_scripts
+      - ./kafka:/kafka_scripts
+    command: airflow scheduler
+    restart: unless-stopped
+
+  # Airflow Worker (Ajout obligatoire !)
+  airflow-worker:
+    build: .                      # ← Important
+    container_name: airflow_worker
+    depends_on:
+      - airflow-scheduler
+      - postgres
+      - mongodb
+      - kafka
+      - spark
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      MONGO_URI: mongodb://mongodb:27017/amazon_reviews
+      SPARK_MASTER: spark://spark:7077
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/plugins:/opt/airflow/plugins
+      - ./data:/data
+      - ./models:/models
+      - ./spark:/spark_scripts
+      - ./kafka:/kafka_scripts
+    command: airflow worker
+    restart: unless-stopped
+
+volumes:
+  mongo_data:
+  postgres_data:

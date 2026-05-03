@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <title>Streaming Temps Réel</title>
+    <style>
+        body { background: #1a1a2e; color: white; font-family: Arial, sans-serif; margin: 0; padding: 20px; }
+        h1 { color: #f0a500; }
+        .card { background: #16213e; border-radius: 10px; padding: 15px; margin: 10px 0; border-left: 5px solid #444; }
+        .positif { border-left-color: #2ecc71; }
+        .negatif { border-left-color: #e74c3c; }
+        .neutre  { border-left-color: #f39c12; }
+        .badge { display: inline-block; padding: 4px 10px; border-radius: 20px; font-size: 12px; font-weight: bold; margin-bottom: 8px; }
+        .badge.positif { background: #2ecc71; color: #000; }
+        .badge.negatif { background: #e74c3c; color: #fff; }
+        .badge.neutre  { background: #f39c12; color: #000; }
+        .score { float: right; font-size: 12px; color: #aaa; }
+        .text  { font-size: 14px; color: #ccc; margin-top: 8px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+        .summary { font-weight: bold; font-size: 16px; }
+        #stats { display: flex; gap: 20px; margin-bottom: 20px; }
+        .stat-box { background: #16213e; border-radius: 10px; padding: 15px 25px; text-align: center; }
+        .stat-box .number { font-size: 32px; font-weight: bold; color: #f0a500; }
+        .stat-box .label  { font-size: 12px; color: #aaa; }
+        #refresh-btn { background: #f0a500; color: #000; border: none; padding: 10px 20px; border-radius: 8px; cursor: pointer; font-weight: bold; margin-bottom: 20px; }
+    </style>
+</head>
+<body>
+    <h1>⚡ Flux de Prédictions en Temps Réel</h1>
+
+    <div id="stats">
+        <div class="stat-box"><div class="number" id="total">-</div><div class="label">Total</div></div>
+        <div class="stat-box"><div class="number" style="color:#2ecc71" id="pos">-</div><div class="label">😊 Positifs</div></div>
+        <div class="stat-box"><div class="number" style="color:#f39c12" id="neu">-</div><div class="label">😐 Neutres</div></div>
+        <div class="stat-box"><div class="number" style="color:#e74c3c" id="neg">-</div><div class="label">😡 Négatifs</div></div>
+    </div>
+
+    <button id="refresh-btn" onclick="loadData()">🔄 Rafraîchir</button>
+
+    <div id="reviews"></div>
+
+    <script>
+        function loadData() {
+            // Stats
+            fetch('/api/stats')
+                .then(r => r.json())
+                .then(data => {
+                    document.getElementById('total').textContent = data.streaming || 0;
+                    document.getElementById('pos').textContent   = data.positifs  || 0;
+                    document.getElementById('neu').textContent   = data.neutres   || 0;
+                    document.getElementById('neg').textContent   = data.negatifs  || 0;
+                });
+
+            // Reviews
+            fetch('/api/live')
+                .then(r => r.json())
+                .then(data => {
+                    const container = document.getElementById('reviews');
+                    container.innerHTML = '';
+                    data.forEach(r => {
+                        const cls = r.sentiment === 'Positif' ? 'positif' : r.sentiment === 'Négatif' ? 'negatif' : 'neutre';
+                        container.innerHTML += `
+                            <div class="card ${cls}">
+                                <span class="badge ${cls}">${r.emoji} ${r.sentiment}</span>
+                                <span class="score">⭐ ${r.score}/5</span>
+                                <div class="summary">${r.summary || ''}</div>
+                                <div class="text">${r.text || ''}</div>
+                            </div>`;
+                    });
+                });
+        }
+
+        // Charger au démarrage
+        loadData();
+        // Rafraîchir toutes les 10 secondes
+        setInterval(loadData, 10000);
+    </script>
+</body>
+</html>

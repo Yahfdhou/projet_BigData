@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+
+# Runtime / generated data
+data/
+train_model.log
+airflow/logs/
+spark_checkpoints/
+spark_local/
+
+# Local model outputs can be regenerated
+models/best_model/
