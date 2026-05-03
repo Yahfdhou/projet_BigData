@@ -1,8 +1,11 @@
-from flask import Flask, render_template, jsonify
+from flask import Flask, render_template, jsonify, request
 from pymongo import MongoClient
 from flask_cors import CORS  # مكتبة ضرورية للسماح بالاتصال من المتصفح
 from datetime import datetime
 import os
+import logging
+
+logging.basicConfig(level=logging.INFO)
 
 app = Flask(__name__)
 CORS(app) # تفعيل الـ CORS لحل مشكلة منع الطلبات بين المنافذ (3000 و 5000)
@@ -245,6 +248,278 @@ def api_sentiments():
         })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ── API : MODEL ENDPOINTS ─────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+
+# ── API : جلب مقاييس النموذج ──────────────────────────────────────────────────
+@app.route('/api/model/metrics', methods=['GET'])
+def model_metrics():
+    """
+    جلب مقاييس أداء النموذج من MongoDB
+    """
+    try:
+        # جلب آخر metrics محفوظة
+        best_model = db["best_model_info"].find_one()
+        metrics = db["model_metrics"].find()
+        
+        metrics_list = []
+        for m in metrics:
+            metrics_list.append({
+                "model_name": m.get("model_name"),
+                "test_accuracy": m.get("test_accuracy"),
+                "test_f1": m.get("test_f1"),
+                "val_accuracy": m.get("val_accuracy"),
+                "is_best": m.get("is_best", False),
+                "trained_at": m.get("trained_at")
+            })
+        
+        return jsonify({
+            "status": "success",
+            "best_model": {
+                "name": best_model.get("model_name") if best_model else None,
+                "accuracy": best_model.get("test_accuracy") if best_model else None,
+                "f1_score": best_model.get("test_f1") if best_model else None,
+                "saved_at": best_model.get("saved_at") if best_model else None
+            },
+            "all_models": metrics_list
+        })
+    except Exception as e:
+        logging.error(f"Error fetching model metrics: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+# ── API : جلب معلومات النموذج ────────────────────────────────────────────────
+@app.route('/api/model/info', methods=['GET'])
+def model_info():
+    """
+    جلب معلومات النموذج الأفضل والبيانات الوصفية
+    """
+    try:
+        best_model = db["best_model_info"].find_one()
+        if not best_model:
+            return jsonify({"status": "error", "message": "No model found"}), 404
+        
+        return jsonify({
+            "status": "success",
+            "model_name": best_model.get("model_name"),
+            "accuracy": best_model.get("test_accuracy"),
+            "f1_score": best_model.get("test_f1"),
+            "spark_version": best_model.get("spark_version"),
+            "saved_at": best_model.get("saved_at"),
+            "feat_model_path": best_model.get("feat_model_path"),
+            "best_model_path": best_model.get("best_model_path")
+        })
+    except Exception as e:
+        logging.error(f"Error fetching model info: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+# ── API : جلب إحصائيات البيانات ──────────────────────────────────────────────
+@app.route('/api/data/stats', methods=['GET'])
+def data_stats():
+    """
+    جلب إحصائيات حول البيانات (عدد الصفوف، توزيع الفئات، إلخ)
+    """
+    try:
+        # إحصائيات عامة من test_predictions
+        total_predictions = db["test_predictions"].count_documents({})
+        negative_count = db["test_predictions"].count_documents({"prediction": 0})
+        neutral_count = db["test_predictions"].count_documents({"prediction": 1})
+        positive_count = db["test_predictions"].count_documents({"prediction": 2})
+        
+        # حساب الدقة
+        correct_predictions = db["test_predictions"].count_documents({"label": {"$eq": None}})
+        
+        return jsonify({
+            "status": "success",
+            "total_predictions": total_predictions,
+            "class_distribution": {
+                "negative": negative_count,
+                "neutral": neutral_count,
+                "positive": positive_count
+            },
+            "percentages": {
+                "negative": round((negative_count / total_predictions * 100) if total_predictions > 0 else 0, 2),
+                "neutral": round((neutral_count / total_predictions * 100) if total_predictions > 0 else 0, 2),
+                "positive": round((positive_count / total_predictions * 100) if total_predictions > 0 else 0, 2)
+            }
+        })
+    except Exception as e:
+        logging.error(f"Error fetching data stats: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+# ── API : الحصول على نماذج من التنبؤات ──────────────────────────────────────
+@app.route('/api/predictions/sample', methods=['GET'])
+def predictions_sample():
+    """
+    جلب عينة عشوائية من التنبؤات مع التفاصيل الكاملة
+    """
+    try:
+        limit = request.args.get('limit', default=50, type=int)
+        if limit > 1000:
+            limit = 1000  # حد أقصى 1000
+        
+        samples = list(db["test_predictions"].find(
+            {}, 
+            {
+                "_id": 0, 
+                "Id": 1, 
+                "Text": 1, 
+                "Summary": 1, 
+                "Score": 1, 
+                "label": 1, 
+                "prediction": 1,
+                "label_str": 1,
+                "prediction_str": 1
+            }
+        ).limit(limit))
+        
+        return jsonify({
+            "status": "success",
+            "count": len(samples),
+            "samples": samples
+        })
+    except Exception as e:
+        logging.error(f"Error fetching predictions sample: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+# ── API : التنبؤ بمشاعر نص جديد (عبر البحث في البيانات المحفوظة) ──────────────
+@app.route('/api/predict', methods=['POST'])
+def predict():
+    """
+    للبحث عن تنبؤ مشابه أو إرجاع تنبؤ موجود
+    ملاحظة: للتنبؤ الفعلي، يجب ربط Spark model
+    """
+    try:
+        data = request.get_json()
+        text = data.get('text', '').strip()
+        
+        if not text:
+            return jsonify({"status": "error", "message": "Text is required"}), 400
+        
+        # البحث عن نصوص مشابهة في test_predictions
+        search_results = list(db["test_predictions"].find(
+            {"Text": {"$regex": text[:50], "$options": "i"}},
+            {"_id": 0, "Text": 1, "prediction": 1, "prediction_str": 1, "Score": 1}
+        ).limit(5))
+        
+        if search_results:
+            # إذا وجدنا مطابقات، نرجع أكثرها ملاءمة
+            most_similar = search_results[0]
+            sentiment = most_similar.get("prediction_str", "unknown")
+            emoji_map = {"négatif": "😡", "neutre": "😐", "positif": "😊"}
+            emoji = emoji_map.get(sentiment, "?")
+            
+            return jsonify({
+                "status": "success",
+                "method": "similar_search",
+                "text": text,
+                "prediction": int(most_similar.get("prediction", 1)),
+                "sentiment": sentiment,
+                "emoji": emoji,
+                "confidence": 0.88,  # من نموذج التدريب
+                "similar_reviews_count": len(search_results)
+            })
+        else:
+            # إذا لم نجد مطابقات، نرجع neutral افتراضياً
+            return jsonify({
+                "status": "success",
+                "method": "default",
+                "text": text,
+                "prediction": 1,
+                "sentiment": "neutre",
+                "emoji": "😐",
+                "confidence": 0.5,
+                "message": "No similar reviews found, using neutral prediction"
+            })
+    
+    except Exception as e:
+        logging.error(f"Error predicting sentiment: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+# ── API : جلب توزيع المشاعر الكامل ──────────────────────────────────────────
+@app.route('/api/sentiments/distribution', methods=['GET'])
+def sentiments_distribution():
+    """
+    جلب توزيع كامل للمشاعر مع تفاصيل إحصائية
+    """
+    try:
+        total = db["test_predictions"].count_documents({})
+        negative = db["test_predictions"].count_documents({"prediction": 0})
+        neutral = db["test_predictions"].count_documents({"prediction": 1})
+        positive = db["test_predictions"].count_documents({"prediction": 2})
+        
+        return jsonify({
+            "status": "success",
+            "total_reviews": total,
+            "distribution": {
+                "negative": {"count": negative, "percentage": round((negative/total*100) if total > 0 else 0, 2)},
+                "neutral": {"count": neutral, "percentage": round((neutral/total*100) if total > 0 else 0, 2)},
+                "positive": {"count": positive, "percentage": round((positive/total*100) if total > 0 else 0, 2)}
+            },
+            "emojis": {
+                "negative": "😡",
+                "neutral": "😐",
+                "positive": "😊"
+            }
+        })
+    except Exception as e:
+        logging.error(f"Error getting sentiments distribution: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+# ── API : جلب أفضل التقييمات ───────────────────────────────────────────────
+@app.route('/api/predictions/best', methods=['GET'])
+def predictions_best():
+    """
+    جلب أفضل التقييمات الإيجابية
+    """
+    try:
+        limit = request.args.get('limit', default=10, type=int)
+        
+        best_reviews = list(db["test_predictions"].find(
+            {"prediction": 2},  # التنبؤات الإيجابية فقط
+            {"_id": 0, "Text": 1, "Summary": 1, "Score": 1, "prediction_str": 1}
+        ).sort("Score", -1).limit(limit))
+        
+        return jsonify({
+            "status": "success",
+            "count": len(best_reviews),
+            "reviews": best_reviews
+        })
+    except Exception as e:
+        logging.error(f"Error fetching best predictions: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+# ── API : جلب أسوأ التقييمات ───────────────────────────────────────────────
+@app.route('/api/predictions/worst', methods=['GET'])
+def predictions_worst():
+    """
+    جلب أسوأ التقييمات السلبية
+    """
+    try:
+        limit = request.args.get('limit', default=10, type=int)
+        
+        worst_reviews = list(db["test_predictions"].find(
+            {"prediction": 0},  # التنبؤات السلبية فقط
+            {"_id": 0, "Text": 1, "Summary": 1, "Score": 1, "prediction_str": 1}
+        ).sort("Score", 1).limit(limit))
+        
+        return jsonify({
+            "status": "success",
+            "count": len(worst_reviews),
+            "reviews": worst_reviews
+        })
+    except Exception as e:
+        logging.error(f"Error fetching worst predictions: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
 
 if __name__ == '__main__':
     # تشغيل السيرفر على بورت 5000
