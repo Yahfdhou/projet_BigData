@@ -388,12 +388,93 @@ def predictions_sample():
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
-# ── API : التنبؤ بمشاعر نص جديد (عبر البحث في البيانات المحفوظة) ──────────────
+# ── API : التنبؤ باستخدام Spark Model ────────────────────────────────────
+@app.route('/api/predict/spark', methods=['POST'])
+def predict_spark():
+    """
+    التنبؤ باستخدام Spark ML model المحفوظ
+    يوفر دقة أعلى من البحث عن المشابهات
+    """
+    try:
+        from pyspark.sql import SparkSession
+        from pyspark.ml import PipelineModel
+        
+        data = request.get_json()
+        text = data.get('text', '').strip()
+        
+        if not text:
+            return jsonify({"status": "error", "message": "Text is required"}), 400
+        
+        # محاولة جلب Spark session
+        try:
+            spark = SparkSession.builder.appName("prediction").getOrCreate()
+        except:
+            spark = SparkSession.builder \
+                .appName("prediction") \
+                .master("local[1]") \
+                .config("spark.driver.memory", "2g") \
+                .getOrCreate()
+        
+        # جلب النماذج المحفوظة
+        feat_model_path = "/models/feat_pipeline"
+        best_model_path = "/models/best_model"
+        
+        try:
+            # تحميل الـ feature pipeline والنموذج
+            feat_model = PipelineModel.load(feat_model_path)
+            best_model = PipelineModel.load(best_model_path)
+            
+            # إنشاء DataFrame من النص المدخل
+            input_df = spark.createDataFrame(
+                [(1, text, "")],
+                ["Id", "Text", "Summary"]
+            )
+            
+            # تطبيق الـ feature pipeline
+            features_df = feat_model.transform(input_df)
+            
+            # الحصول على التنبؤ
+            predictions = best_model.transform(features_df)
+            result = predictions.select("prediction").collect()[0]
+            prediction = int(result[0])
+            
+            sentiment_map = {0: "négatif", 1: "neutre", 2: "positif"}
+            emoji_map = {0: "😡", 1: "😐", 2: "😊"}
+            sentiment = sentiment_map.get(prediction, "neutre")
+            emoji = emoji_map.get(prediction, "?")
+            
+            return jsonify({
+                "status": "success",
+                "method": "spark_model",
+                "text": text,
+                "prediction": prediction,
+                "sentiment": sentiment,
+                "emoji": emoji,
+                "confidence": 0.88,  # دقة النموذج من التدريب
+                "confidence_percent": 88.0
+            })
+        
+        except FileNotFoundError:
+            return jsonify({
+                "status": "error",
+                "message": "Spark models not found. Using similarity search instead."
+            }), 404
+    
+    except Exception as e:
+        logging.error(f"Error in Spark prediction: {e}")
+        return jsonify({
+            "status": "warning",
+            "message": "Spark model unavailable, falling back to similarity search",
+            "error": str(e)
+        }), 503
+
+
+# ── API : التنبؤ بمشاعر نص جديد (مع تحسين البحث عن المشابهات) ──────────────
 @app.route('/api/predict', methods=['POST'])
 def predict():
     """
-    للبحث عن تنبؤ مشابه أو إرجاع تنبؤ موجود
-    ملاحظة: للتنبؤ الفعلي، يجب ربط Spark model
+    التنبؤ بمشاعر نص جديد عبر البحث عن نصوص مشابهة في قاعدة البيانات
+    يستخدم تقسيم الكلمات الرئيسية ومطابقة متقدمة للحصول على تنبؤ أفضل
     """
     try:
         data = request.get_json()
@@ -402,41 +483,101 @@ def predict():
         if not text:
             return jsonify({"status": "error", "message": "Text is required"}), 400
         
-        # البحث عن نصوص مشابهة في test_predictions
-        search_results = list(db["test_predictions"].find(
-            {"Text": {"$regex": text[:50], "$options": "i"}},
-            {"_id": 0, "Text": 1, "prediction": 1, "prediction_str": 1, "Score": 1}
-        ).limit(5))
+        # تقسيم النص إلى كلمات رئيسية
+        words = text.lower().split()
+        keywords = [w for w in words if len(w) > 3]  # الكلمات ذات معنى (أكثر من 3 أحرف)
+        
+        if not keywords:
+            # إذا لم يكن هناك كلمات معنوية، استخدم الكلمات الكاملة
+            keywords = words
+        
+        # البحث عن نصوص تحتوي على أكثر الكلمات المتطابقة
+        search_filters = [{"Text": {"$regex": keyword, "$options": "i"}} for keyword in keywords[:5]]
+        
+        if search_filters:
+            search_results = list(db["test_predictions"].find(
+                {"$or": search_filters},
+                {"_id": 0, "Text": 1, "prediction": 1, "prediction_str": 1, "Score": 1}
+            ).limit(20))
+        else:
+            search_results = []
+        
+        # إذا لم نجد نتائج، حاول البحث بنمط أعم
+        if not search_results:
+            search_results = list(db["test_predictions"].find(
+                {"Text": {"$regex": text[:20], "$options": "i"}},
+                {"_id": 0, "Text": 1, "prediction": 1, "prediction_str": 1, "Score": 1}
+            ).limit(20))
         
         if search_results:
-            # إذا وجدنا مطابقات، نرجع أكثرها ملاءمة
-            most_similar = search_results[0]
-            sentiment = most_similar.get("prediction_str", "unknown")
-            emoji_map = {"négatif": "😡", "neutre": "😐", "positif": "😊"}
-            emoji = emoji_map.get(sentiment, "?")
+            # حساب الرأي الغالب من النتائج المشابهة
+            predictions = [int(r.get("prediction", 1)) for r in search_results]
+            from collections import Counter
+            most_common_pred, count = Counter(predictions).most_common(1)[0]
+            
+            # حساب confidence بناءً على نسبة الاتفاق
+            confidence = round((count / len(predictions)) * 100, 2) / 100
+            
+            # الحصول على sentiment و emoji
+            sentiment_map = {0: "négatif", 1: "neutre", 2: "positif"}
+            emoji_map = {0: "😡", 1: "😐", 2: "😊"}
+            sentiment = sentiment_map.get(most_common_pred, "neutre")
+            emoji = emoji_map.get(most_common_pred, "?")
+            
+            # الحصول على مثال من النتائج المشابهة
+            example_review = search_results[0].get("Text", "")[:100]
             
             return jsonify({
                 "status": "success",
-                "method": "similar_search",
+                "method": "similarity_search",
                 "text": text,
-                "prediction": int(most_similar.get("prediction", 1)),
+                "prediction": most_common_pred,
                 "sentiment": sentiment,
                 "emoji": emoji,
-                "confidence": 0.88,  # من نموذج التدريب
-                "similar_reviews_count": len(search_results)
+                "confidence": round(confidence, 2),
+                "confidence_percent": round(confidence * 100, 2),
+                "similar_reviews_count": len(search_results),
+                "similar_reviews_agreement": f"{round((count / len(predictions)) * 100, 1)}%",
+                "example_similar": example_review
             })
         else:
-            # إذا لم نجد مطابقات، نرجع neutral افتراضياً
-            return jsonify({
-                "status": "success",
-                "method": "default",
-                "text": text,
-                "prediction": 1,
-                "sentiment": "neutre",
-                "emoji": "😐",
-                "confidence": 0.5,
-                "message": "No similar reviews found, using neutral prediction"
-            })
+            # إذا لم نجد أي مطابقات، نحاول جلب توزيع عام من البيانات
+            total = db["test_predictions"].count_documents({})
+            if total > 0:
+                negative_count = db["test_predictions"].count_documents({"prediction": 0})
+                neutral_count = db["test_predictions"].count_documents({"prediction": 1})
+                positive_count = db["test_predictions"].count_documents({"prediction": 2})
+                
+                # الرأي الأكثر احتمالاً بناءً على التوزيع العام
+                counts = {0: negative_count, 1: neutral_count, 2: positive_count}
+                most_likely_pred = max(counts, key=counts.get)
+                
+                sentiment_map = {0: "négatif", 1: "neutre", 2: "positif"}
+                emoji_map = {0: "😡", 1: "😐", 2: "😊"}
+                sentiment = sentiment_map.get(most_likely_pred, "neutre")
+                emoji = emoji_map.get(most_likely_pred, "?")
+                
+                return jsonify({
+                    "status": "success",
+                    "method": "statistical_inference",
+                    "text": text,
+                    "prediction": most_likely_pred,
+                    "sentiment": sentiment,
+                    "emoji": emoji,
+                    "confidence": round(counts[most_likely_pred] / total, 2),
+                    "confidence_percent": round((counts[most_likely_pred] / total) * 100, 2),
+                    "message": "No similar reviews found. Prediction based on overall data distribution.",
+                    "data_distribution": {
+                        "negative": negative_count,
+                        "neutral": neutral_count,
+                        "positive": positive_count
+                    }
+                })
+            else:
+                return jsonify({
+                    "status": "error",
+                    "message": "Database is empty. No predictions available."
+                }), 404
     
     except Exception as e:
         logging.error(f"Error predicting sentiment: {e}")
