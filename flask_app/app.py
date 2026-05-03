@@ -4,6 +4,9 @@ from flask_cors import CORS  # مكتبة ضرورية للسماح بالاتص
 from datetime import datetime
 import os
 import logging
+import re
+import math
+import threading
 
 logging.basicConfig(level=logging.INFO)
 
@@ -15,6 +18,119 @@ CORS(app) # تفعيل الـ CORS لحل مشكلة منع الطلبات بي�
 MONGO_URI = os.environ.get("MONGO_URI", "mongodb://mongodb:27017/")
 client = MongoClient(MONGO_URI)
 db = client["amazon_reviews"]
+
+# ── Spark model inference runtime ─────────────────────────────────────────────
+SPARK_MODELS_ROOT = "/models/trained_pipelines"
+SUPPORTED_MODELS = ["LogisticRegression", "LinearSVC_OvR"]
+_spark_session = None
+_model_cache = {}
+_spark_lock = threading.Lock()
+
+
+def _clean_for_inference(text: str) -> str:
+    """Lightweight cleaning aligned with training expectations."""
+    if not isinstance(text, str):
+        return ""
+    text = text.lower()
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"https?://\S+|www\.\S+", " ", text)
+    text = re.sub(r"[^a-z\s]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _get_spark_session():
+    global _spark_session
+    with _spark_lock:
+        if _spark_session is None:
+            from pyspark.sql import SparkSession
+            _spark_session = (
+                SparkSession.builder
+                .appName("flask_model_inference")
+                .master("local[1]")
+                .config("spark.driver.memory", "2g")
+                .config("spark.sql.shuffle.partitions", "2")
+                .getOrCreate()
+            )
+            _spark_session.sparkContext.setLogLevel("ERROR")
+    return _spark_session
+
+
+def _resolve_model_name(requested_model: str) -> str:
+    if requested_model and requested_model in SUPPORTED_MODELS:
+        return requested_model
+    best = db["best_model_info"].find_one({}, {"_id": 0, "model_name": 1}) or {}
+    best_name = best.get("model_name")
+    if best_name in SUPPORTED_MODELS:
+        return best_name
+    return "LogisticRegression"
+
+
+def _load_pipeline_model(model_name: str):
+    if model_name in _model_cache:
+        return _model_cache[model_name]
+
+    from pyspark.ml import PipelineModel
+
+    model_path = f"{SPARK_MODELS_ROOT}/{model_name}"
+    model = PipelineModel.load(model_path)
+    _model_cache[model_name] = model
+    return model
+
+
+def _predict_with_selected_model(text: str, summary: str, model_name: str):
+    spark = _get_spark_session()
+    model = _load_pipeline_model(model_name)
+
+    clean_text = _clean_for_inference(text)
+    clean_summary = _clean_for_inference(summary)
+    now = datetime.utcnow()
+
+    row = {
+        "Id": 0,
+        "ProductId": "",
+        "UserId": "",
+        "Score": 3,
+        "Summary": summary,
+        "Text": text,
+        "Time": int(now.timestamp()),
+        "HelpfulnessNumerator": 0,
+        "HelpfulnessDenominator": 0,
+        "label": 1.0,
+        "clean_text": clean_text,
+        "clean_summary": clean_summary,
+        "helpfulness_ratio": 0.0,
+        "year": float(now.year),
+        "month": float(now.month),
+        "dayofweek": float(((now.weekday() + 1) % 7) + 1),
+        "text_length": float(len(text)),
+        "summary_length": float(len(summary)),
+        "word_count": float(len(text.split())),
+    }
+
+    input_df = spark.createDataFrame([row])
+    pred_df = model.transform(input_df)
+    pred_row = pred_df.select("prediction", "probability", "rawPrediction").collect()[0]
+
+    prediction = int(pred_row["prediction"])
+    confidence = None
+
+    prob = pred_row["probability"]
+    if prob is not None:
+        vals = list(prob)
+        confidence = float(max(vals))
+    else:
+        raw = pred_row["rawPrediction"]
+        if raw is not None:
+            raw_vals = list(raw)
+            if len(raw_vals) > 1:
+                sorted_vals = sorted(raw_vals)
+                margin = sorted_vals[-1] - sorted_vals[-2]
+                confidence = 1.0 / (1.0 + math.exp(-margin))
+
+    if confidence is None:
+        confidence = 0.5
+
+    return prediction, round(float(confidence), 4)
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 @app.route('/')
@@ -309,8 +425,8 @@ def model_info():
             "f1_score": best_model.get("test_f1"),
             "spark_version": best_model.get("spark_version"),
             "saved_at": best_model.get("saved_at"),
-            "feat_model_path": best_model.get("feat_model_path"),
-            "best_model_path": best_model.get("best_model_path")
+            "model_path": best_model.get("model_path", "/models/best_model"),
+            "available_models": best_model.get("available_models", {m: f"{SPARK_MODELS_ROOT}/{m}" for m in SUPPORTED_MODELS})
         })
     except Exception as e:
         logging.error(f"Error fetching model info: {e}")
@@ -388,200 +504,62 @@ def predictions_sample():
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
-# ── API : التنبؤ باستخدام Spark Model ────────────────────────────────────
+# ── API : التنبؤ باستخدام نموذج محدد ────────────────────────────────────────
 @app.route('/api/predict/spark', methods=['POST'])
-def predict_spark():
-    """
-    التنبؤ باستخدام Spark ML model المحفوظ
-    يوفر دقة أعلى من البحث عن المشابهات
-    """
-    try:
-        from pyspark.sql import SparkSession
-        from pyspark.ml import PipelineModel
-        
-        data = request.get_json()
-        text = data.get('text', '').strip()
-        
-        if not text:
-            return jsonify({"status": "error", "message": "Text is required"}), 400
-        
-        # محاولة جلب Spark session
-        try:
-            spark = SparkSession.builder.appName("prediction").getOrCreate()
-        except:
-            spark = SparkSession.builder \
-                .appName("prediction") \
-                .master("local[1]") \
-                .config("spark.driver.memory", "2g") \
-                .getOrCreate()
-        
-        # جلب النماذج المحفوظة
-        feat_model_path = "/models/feat_pipeline"
-        best_model_path = "/models/best_model"
-        
-        try:
-            # تحميل الـ feature pipeline والنموذج
-            feat_model = PipelineModel.load(feat_model_path)
-            best_model = PipelineModel.load(best_model_path)
-            
-            # إنشاء DataFrame من النص المدخل
-            input_df = spark.createDataFrame(
-                [(1, text, "")],
-                ["Id", "Text", "Summary"]
-            )
-            
-            # تطبيق الـ feature pipeline
-            features_df = feat_model.transform(input_df)
-            
-            # الحصول على التنبؤ
-            predictions = best_model.transform(features_df)
-            result = predictions.select("prediction").collect()[0]
-            prediction = int(result[0])
-            
-            sentiment_map = {0: "négatif", 1: "neutre", 2: "positif"}
-            emoji_map = {0: "😡", 1: "😐", 2: "😊"}
-            sentiment = sentiment_map.get(prediction, "neutre")
-            emoji = emoji_map.get(prediction, "?")
-            
-            return jsonify({
-                "status": "success",
-                "method": "spark_model",
-                "text": text,
-                "prediction": prediction,
-                "sentiment": sentiment,
-                "emoji": emoji,
-                "confidence": 0.88,  # دقة النموذج من التدريب
-                "confidence_percent": 88.0
-            })
-        
-        except FileNotFoundError:
-            return jsonify({
-                "status": "error",
-                "message": "Spark models not found. Using similarity search instead."
-            }), 404
-    
-    except Exception as e:
-        logging.error(f"Error in Spark prediction: {e}")
-        return jsonify({
-            "status": "warning",
-            "message": "Spark model unavailable, falling back to similarity search",
-            "error": str(e)
-        }), 503
-
-
-# ── API : التنبؤ بمشاعر نص جديد (مع تحسين البحث عن المشابهات) ──────────────
 @app.route('/api/predict', methods=['POST'])
 def predict():
     """
-    التنبؤ بمشاعر نص جديد عبر البحث عن نصوص مشابهة في قاعدة البيانات
-    يستخدم تقسيم الكلمات الرئيسية ومطابقة متقدمة للحصول على تنبؤ أفضل
+    Predict sentiment with a selected trained model.
+    Accepted model_name: LogisticRegression | LinearSVC_OvR | auto.
     """
     try:
-        data = request.get_json()
-        text = data.get('text', '').strip()
-        
+        payload = request.get_json(silent=True) or {}
+        text = (payload.get("text") or "").strip()
+        summary = (payload.get("summary") or "").strip()
+        requested_model = (payload.get("model_name") or payload.get("model") or "auto").strip()
+
         if not text:
             return jsonify({"status": "error", "message": "Text is required"}), 400
-        
-        # تقسيم النص إلى كلمات رئيسية
-        words = text.lower().split()
-        keywords = [w for w in words if len(w) > 3]  # الكلمات ذات معنى (أكثر من 3 أحرف)
-        
-        if not keywords:
-            # إذا لم يكن هناك كلمات معنوية، استخدم الكلمات الكاملة
-            keywords = words
-        
-        # البحث عن نصوص تحتوي على أكثر الكلمات المتطابقة
-        search_filters = [{"Text": {"$regex": keyword, "$options": "i"}} for keyword in keywords[:5]]
-        
-        if search_filters:
-            search_results = list(db["test_predictions"].find(
-                {"$or": search_filters},
-                {"_id": 0, "Text": 1, "prediction": 1, "prediction_str": 1, "Score": 1}
-            ).limit(20))
+
+        if requested_model.lower() == "auto":
+            model_name = _resolve_model_name(None)
+        elif requested_model in SUPPORTED_MODELS:
+            model_name = requested_model
         else:
-            search_results = []
-        
-        # إذا لم نجد نتائج، حاول البحث بنمط أعم
-        if not search_results:
-            search_results = list(db["test_predictions"].find(
-                {"Text": {"$regex": text[:20], "$options": "i"}},
-                {"_id": 0, "Text": 1, "prediction": 1, "prediction_str": 1, "Score": 1}
-            ).limit(20))
-        
-        if search_results:
-            # حساب الرأي الغالب من النتائج المشابهة
-            predictions = [int(r.get("prediction", 1)) for r in search_results]
-            from collections import Counter
-            most_common_pred, count = Counter(predictions).most_common(1)[0]
-            
-            # حساب confidence بناءً على نسبة الاتفاق
-            confidence = round((count / len(predictions)) * 100, 2) / 100
-            
-            # الحصول على sentiment و emoji
-            sentiment_map = {0: "négatif", 1: "neutre", 2: "positif"}
-            emoji_map = {0: "😡", 1: "😐", 2: "😊"}
-            sentiment = sentiment_map.get(most_common_pred, "neutre")
-            emoji = emoji_map.get(most_common_pred, "?")
-            
-            # الحصول على مثال من النتائج المشابهة
-            example_review = search_results[0].get("Text", "")[:100]
-            
             return jsonify({
-                "status": "success",
-                "method": "similarity_search",
-                "text": text,
-                "prediction": most_common_pred,
-                "sentiment": sentiment,
-                "emoji": emoji,
-                "confidence": round(confidence, 2),
-                "confidence_percent": round(confidence * 100, 2),
-                "similar_reviews_count": len(search_results),
-                "similar_reviews_agreement": f"{round((count / len(predictions)) * 100, 1)}%",
-                "example_similar": example_review
-            })
-        else:
-            # إذا لم نجد أي مطابقات، نحاول جلب توزيع عام من البيانات
-            total = db["test_predictions"].count_documents({})
-            if total > 0:
-                negative_count = db["test_predictions"].count_documents({"prediction": 0})
-                neutral_count = db["test_predictions"].count_documents({"prediction": 1})
-                positive_count = db["test_predictions"].count_documents({"prediction": 2})
-                
-                # الرأي الأكثر احتمالاً بناءً على التوزيع العام
-                counts = {0: negative_count, 1: neutral_count, 2: positive_count}
-                most_likely_pred = max(counts, key=counts.get)
-                
-                sentiment_map = {0: "négatif", 1: "neutre", 2: "positif"}
-                emoji_map = {0: "😡", 1: "😐", 2: "😊"}
-                sentiment = sentiment_map.get(most_likely_pred, "neutre")
-                emoji = emoji_map.get(most_likely_pred, "?")
-                
-                return jsonify({
-                    "status": "success",
-                    "method": "statistical_inference",
-                    "text": text,
-                    "prediction": most_likely_pred,
-                    "sentiment": sentiment,
-                    "emoji": emoji,
-                    "confidence": round(counts[most_likely_pred] / total, 2),
-                    "confidence_percent": round((counts[most_likely_pred] / total) * 100, 2),
-                    "message": "No similar reviews found. Prediction based on overall data distribution.",
-                    "data_distribution": {
-                        "negative": negative_count,
-                        "neutral": neutral_count,
-                        "positive": positive_count
-                    }
-                })
-            else:
-                return jsonify({
-                    "status": "error",
-                    "message": "Database is empty. No predictions available."
-                }), 404
-    
+                "status": "error",
+                "message": "Invalid model_name",
+                "available_models": SUPPORTED_MODELS + ["auto"]
+            }), 400
+
+        prediction, confidence = _predict_with_selected_model(text, summary, model_name)
+
+        sentiment_map = {0: "négatif", 1: "neutre", 2: "positif"}
+        emoji_map = {0: "😡", 1: "😐", 2: "😊"}
+
+        return jsonify({
+            "status": "success",
+            "method": "spark_trained_model",
+            "model_used": model_name,
+            "text": text,
+            "summary": summary,
+            "prediction": prediction,
+            "sentiment": sentiment_map.get(prediction, "neutre"),
+            "emoji": emoji_map.get(prediction, "?"),
+            "confidence": round(confidence, 4),
+            "confidence_percent": round(confidence * 100, 2),
+            "model_linked": True,
+            "available_models": SUPPORTED_MODELS
+        })
     except Exception as e:
-        logging.error(f"Error predicting sentiment: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+        logging.error(f"Error predicting sentiment with trained model: {e}")
+        return jsonify({
+            "status": "error",
+            "message": "Prediction failed. Ensure trained model files exist in /models/trained_pipelines/",
+            "error": str(e),
+            "model_linked": False,
+            "available_models": SUPPORTED_MODELS
+        }), 500
 
 
 # ── API : جلب توزيع المشاعر الكامل ──────────────────────────────────────────

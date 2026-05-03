@@ -412,27 +412,38 @@ print(classification_report(
 # 10. SAUVEGARDE DU MEILLEUR MODÈLE
 # ============================================================
 
-MODEL_PATH = "/models/best_model"
+MODELS_ROOT_PATH = "/models/trained_pipelines"
+BEST_MODEL_PATH = "/models/best_model"
 
-if os.path.exists(MODEL_PATH):
-    shutil.rmtree(MODEL_PATH)
-    print(f"🗑️  Ancien modèle supprimé : {MODEL_PATH}")
+for path in [MODELS_ROOT_PATH, BEST_MODEL_PATH]:
+    if os.path.exists(path):
+        shutil.rmtree(path)
+        print(f"🗑️  Ancien modèle supprimé : {path}")
 
-best_clf = classifiers[best_name]
+os.makedirs(MODELS_ROOT_PATH, exist_ok=True)
 
-full_pipeline = Pipeline(stages=[
-    tok_text, sw_text, htf_text, idf_text,
-    tok_sum,  sw_sum,  htf_sum,  idf_sum,
-    assembler,
-    best_clf
-])
+trained_full_pipelines = {}
+for model_name, clf in classifiers.items():
+    print(f"⏳ Réentraînement du pipeline complet ({model_name}) pour sauvegarde...")
+    full_pipeline = Pipeline(stages=[
+        tok_text, sw_text, htf_text, idf_text,
+        tok_sum,  sw_sum,  htf_sum,  idf_sum,
+        assembler,
+        clf
+    ])
+    full_pipeline_model = full_pipeline.fit(train_df)
+    model_save_path = f"{MODELS_ROOT_PATH}/{model_name}"
+    full_pipeline_model.write().overwrite().save(model_save_path)
+    trained_full_pipelines[model_name] = {
+        "path": model_save_path,
+        "pipeline": full_pipeline_model
+    }
+    print(f"✅ Pipeline complet sauvegardé : {model_save_path}")
 
-print(f"⏳ Réentraînement du pipeline complet ({best_name}) pour sauvegarde...")
-full_pipeline_model = full_pipeline.fit(train_df)
-
-os.makedirs(MODEL_PATH, exist_ok=True)
-full_pipeline_model.write().overwrite().save(MODEL_PATH)
-print(f"✅ Modèle complet sauvegardé : {MODEL_PATH}")
+# Keep backward-compatible best model path for existing services.
+best_full_pipeline_model = trained_full_pipelines[best_name]["pipeline"]
+best_full_pipeline_model.write().overwrite().save(BEST_MODEL_PATH)
+print(f"✅ Meilleur modèle sauvegardé : {BEST_MODEL_PATH}")
 
 
 # ============================================================
@@ -456,7 +467,7 @@ for name, res in results.items():
 db["model_metrics"].insert_many(metrics_docs)
 print("✅ Métriques sauvegardées dans MongoDB (model_metrics)")
 
-final_preds_full = full_pipeline_model.transform(test_df)
+final_preds_full = best_full_pipeline_model.transform(test_df)
 
 test_sample = final_preds_full.select(
     "Id", "ProductId", "UserId", "Score",
@@ -479,7 +490,10 @@ db["best_model_info"].insert_one({
     "model_name":    best_name,
     "test_accuracy": best_accuracy,
     "test_f1":       best_f1,
-    "model_path":    MODEL_PATH,
+    "model_path":    BEST_MODEL_PATH,
+    "available_models": {
+        name: info["path"] for name, info in trained_full_pipelines.items()
+    },
     "saved_at":      datetime.datetime.utcnow().isoformat(),
     "spark_version": spark.version
 })
