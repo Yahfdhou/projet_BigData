@@ -1,10 +1,17 @@
 FROM python:3.9-slim
 
-# Install Java runtime and procps (ps is required by PySpark startup scripts)
-RUN apt-get update && apt-get install -y default-jre-headless procps && rm -rf /var/lib/apt/lists/*
+# Install Java runtime, procps and native libraries for Spark
+RUN apt-get update && apt-get install -y \
+    default-jre-headless \
+    procps \
+    libsnappy1v5 \
+    libc6 \
+    libgcc1 && \
+    rm -rf /var/lib/apt/lists/*
 
 ENV JAVA_HOME=/usr/lib/jvm/default-java
 ENV PATH=${JAVA_HOME}/bin:${PATH}
+ENV JAVA_TOOL_OPTIONS="-Xmx512m -Xms256m"
 
 WORKDIR /app
 
