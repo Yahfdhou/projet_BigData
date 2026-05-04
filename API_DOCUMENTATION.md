@@ -6,175 +6,243 @@
 Returns sentiment distribution + latest 50 reviews
 
 **Response:**
-```json
-{
-  "distribution": {
-    "total": 1500,
-    "positifs": 900,
-    "neutres": 300,
-    "negatifs": 300,
-    "pourcentages": {
-      "positifs": 60.0,
-      "neutres": 20.0,
-      "negatifs": 20.0
-    }
-  },
-  "recent_reviews": [
-    {
-      "text": "Great product!",
-      "score": 4.5,
-      "prediction": 2.0,
-      "sentiment": "Positif",
-      "emoji": "😊",
-      "summary": "...",
-      "product_id": "B001E4KFG0"
-    }
-  ]
-}
-```
-✅ **Use case:** Pie chart + list of recent reviews
-
----
-
-### 2. **GET /api/stats** (Global statistics)
-Returns aggregated sentiment counts
-
-**Response:**
-```json
-{
-  "total": 1500,
-  "positifs": 900,
-  "neutres": 300,
-  "negatifs": 300,
-  "streaming": 1500
-}
-```
-✅ **Use case:** Dashboard cards (total count, sentiment breakdown)
-
----
-
-### 3. **GET /api/live** (Real-time streaming)
-Returns latest 20 streaming predictions
-
-**Response:**
-```json
-[
-  {
-    "text": "Amazing quality",
-    "score": 5.0,
-    "prediction": 2.0,
-    "sentiment": "Positif",
-    "emoji": "😊",
-    "summary": "Product quality is excellent",
-    "product_id": "B001E4KFG0"
-  }
-]
-```
-✅ **Use case:** Real-time prediction feed
-
----
-
-### 4. **GET /api/offline** (Batch predictions)
-Returns up to 100 offline predictions
-
-**Response:** Same format as `/api/live`
-
-✅ **Use case:** Historical prediction table
-
----
-
-## Additional Endpoints Needed for Graphs
-
-### For Stacked Bar Chart (Predictions by Date)
-Add this endpoint (to be implemented):
-```
-GET /api/predictions-by-date
-```
-**Response format:**
-```json
-{
-  "predictions_by_date": [
-    {
-      "date": "2026-04-28",
-      "negative": 10,
-      "neutral": 25,
-      "positive": 90
-    },
-    {
-      "date": "2026-04-29",
-      "negative": 15,
-      "neutral": 30,
-      "positive": 100
-    }
-  ]
-}
-```
-
----
-
-### For Pie Chart (Product Scoring)
-Add this endpoint (to be implemented):
-```
-GET /api/product-scoring/<product_id>
-```
-**Example:** `GET /api/product-scoring/B001E4KFG0`
-
-**Response format:**
-```json
-{
-  "product_id": "B001E4KFG0",
-  "total": 250,
-  "positive": 160,
-  "neutral": 60,
-  "negative": 30,
-  "average_score": 4.2
-}
-```
-
----
-
-## Frontend Implementation Tips
-
-### Pie Chart (Sentiment Distribution)
-```javascript
-// From /api/sentiments response
-const data = {
-  labels: ['Positif', 'Neutre', 'Négatif'],
-  datasets: [{
-    data: [60.0, 20.0, 20.0],
-    backgroundColor: ['#32CD32', '#FFD700', '#FF6B6B']
-  }]
-};
-```
-
-### Stacked Bar Chart (Predictions by Date)
-```javascript
-// From /api/predictions-by-date response
-const dates = data.map(d => d.date);
-const positive = data.map(d => d.positive);
-const neutral = data.map(d => d.neutral);
-const negative = data.map(d => d.negative);
-```
-
----
+# API Documentation for Frontend Developer
 
 ## Base URL
-- **Local:** `http://localhost:5000`
-- **Docker:** `http://flask_app:5000` (from other containers)
+- Local: `http://localhost:5000`
+- Docker from other containers: `http://flask_app:5000`
 
-## CORS
-✅ CORS is enabled - can call from any origin
+## Authentication Model
+- Authentication uses a JWT access token.
+- The token is returned by `POST /api/auth/register` and `POST /api/auth/login`.
+- Protected endpoints must send `Authorization: Bearer <access_token>`.
+- Default token lifetime is 24 hours unless `JWT_ACCESS_TOKEN_EXPIRES_MINUTES` is changed.
 
-## No authentication required
-All endpoints are public
+## Auth Endpoints
 
----
+### 1. `POST /api/auth/register`
+Creates a new user and returns an access token immediately.
 
-## Required Collections in MongoDB
-- `streaming_predictions` - main data collection with fields:
-  - `text` (string)
-  - `score` (float)
-  - `prediction` (0.0 = negative, 1.0 = neutral, 2.0 = positive)
-  - `summary` (string)
-  - `product_id` (string)
-  - `timestamp` (date) - needed for date grouping
+Request body:
+```json
+{
+  "username": "ahmed123",
+  "email": "ahmed@example.com",
+  "password": "secret123",
+  "full_name": "Ahmed Ali"
+}
+```
+
+Frontend fetch example:
+```javascript
+const response = await fetch("http://localhost:5000/api/auth/register", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    username: "ahmed123",
+    email: "ahmed@example.com",
+    password: "secret123",
+    full_name: "Ahmed Ali"
+  })
+});
+```
+
+Success response:
+```json
+{
+  "status": "success",
+  "message": "user registered successfully",
+  "token_type": "Bearer",
+  "access_token": "eyJhbGciOiJIUzI1NiIs...",
+  "expires_at": "2026-05-05T10:00:00+00:00",
+  "user": {
+    "id": "663738c7f2f3f6f8f2b8a111",
+    "username": "ahmed123",
+    "email": "ahmed@example.com",
+    "full_name": "Ahmed Ali",
+    "role": "user",
+    "is_active": true,
+    "created_at": "2026-05-04T10:00:00+00:00",
+    "updated_at": "2026-05-04T10:00:00+00:00",
+    "last_login": null
+  }
+}
+```
+
+Common errors:
+- `400` if a required field is missing or invalid.
+- `409` if username or email already exists.
+
+### 2. `POST /api/auth/login`
+Logs in with email or username and returns a fresh access token.
+
+Request body using email:
+```json
+{
+  "identifier": "ahmed@example.com",
+  "password": "secret123"
+}
+```
+
+Request body using username:
+```json
+{
+  "identifier": "ahmed123",
+  "password": "secret123"
+}
+```
+
+Frontend fetch example:
+```javascript
+const response = await fetch("http://localhost:5000/api/auth/login", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    identifier: "ahmed@example.com",
+    password: "secret123"
+  })
+});
+```
+
+Success response:
+```json
+{
+  "status": "success",
+  "message": "login successful",
+  "token_type": "Bearer",
+  "access_token": "eyJhbGciOiJIUzI1NiIs...",
+  "expires_at": "2026-05-05T10:00:00+00:00",
+  "user": {
+    "id": "663738c7f2f3f6f8f2b8a111",
+    "username": "ahmed123",
+    "email": "ahmed@example.com",
+    "full_name": "Ahmed Ali",
+    "role": "user",
+    "is_active": true,
+    "created_at": "2026-05-04T10:00:00+00:00",
+    "updated_at": "2026-05-04T10:10:00+00:00",
+    "last_login": "2026-05-04T10:10:00+00:00"
+  }
+}
+```
+
+Common errors:
+- `400` if identifier or password is missing.
+- `401` if credentials are invalid.
+
+### 3. `GET /api/auth/me`
+Returns the authenticated user based on the Bearer token.
+
+Request header:
+```http
+Authorization: Bearer <access_token>
+```
+
+Frontend fetch example:
+```javascript
+const response = await fetch("http://localhost:5000/api/auth/me", {
+  headers: {
+    Authorization: `Bearer ${accessToken}`
+  }
+});
+```
+
+Success response:
+```json
+{
+  "status": "success",
+  "user": {
+    "id": "663738c7f2f3f6f8f2b8a111",
+    "username": "ahmed123",
+    "email": "ahmed@example.com",
+    "full_name": "Ahmed Ali",
+    "role": "user",
+    "is_active": true,
+    "created_at": "2026-05-04T10:00:00+00:00",
+    "updated_at": "2026-05-04T10:10:00+00:00",
+    "last_login": "2026-05-04T10:10:00+00:00"
+  }
+}
+```
+
+### 4. `GET /api/users`
+Returns the registered users with their public info. This endpoint is protected by JWT.
+
+Optional query params:
+- `limit` maximum number of users to return, default `100`, max `500`.
+
+Request header:
+```http
+Authorization: Bearer <access_token>
+```
+
+Frontend fetch example:
+```javascript
+const response = await fetch("http://localhost:5000/api/users?limit=50", {
+  headers: {
+    Authorization: `Bearer ${accessToken}`
+  }
+});
+```
+
+Success response:
+```json
+{
+  "status": "success",
+  "count": 2,
+  "users": [
+    {
+      "id": "663738c7f2f3f6f8f2b8a111",
+      "username": "ahmed123",
+      "email": "ahmed@example.com",
+      "full_name": "Ahmed Ali",
+      "role": "user",
+      "is_active": true,
+      "created_at": "2026-05-04T10:00:00+00:00",
+      "updated_at": "2026-05-04T10:10:00+00:00",
+      "last_login": "2026-05-04T10:10:00+00:00"
+    }
+  ]
+}
+```
+
+Common errors:
+- `401` if the token is missing, invalid, or expired.
+
+## Existing Public API Endpoints
+These remain public and do not require authentication.
+
+- `GET /api/live` latest 20 streaming predictions
+- `GET /api/offline` historical predictions
+- `GET /api/sentiments` distribution + latest 50 reviews
+- `GET /api/stats` global counts
+- `GET /api/predictions-by-date` grouped by date
+- `GET /api/predictions-by-month` grouped by month
+- `GET /api/product-scoring/<product_id>` product summary
+- `GET /api/products` list of product ids
+- `POST /api/predict` and `POST /api/predict/spark` sentiment prediction
+
+## MongoDB Collections Needed
+- `users`
+  - `username`
+  - `username_key`
+  - `email`
+  - `email_key`
+  - `password_hash`
+  - `full_name`
+  - `role`
+  - `is_active`
+  - `created_at`
+  - `updated_at`
+  - `last_login`
+- `streaming_predictions`
+  - `text`
+  - `score`
+  - `prediction`
+  - `summary`
+  - `product_id`
+
+## Frontend Notes
+- Store the `access_token` after register/login.
+- Send it in every protected request using `Authorization: Bearer <token>`.
+- If the API returns `401`, redirect the user to login and clear the stored token.

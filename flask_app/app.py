@@ -1,12 +1,19 @@
-from flask import Flask, render_template, jsonify, request
+from flask import Flask, render_template, jsonify, request, g
 from pymongo import MongoClient
 from flask_cors import CORS  # مكتبة ضرورية للسماح بالاتصال من المتصفح
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import os
 import logging
 import re
 import math
+import base64
+import hashlib
+import hmac
+import json
 import threading
+from functools import wraps
+from werkzeug.security import generate_password_hash, check_password_hash
+from bson import ObjectId
 
 logging.basicConfig(level=logging.INFO)
 
@@ -18,6 +25,141 @@ CORS(app) # تفعيل الـ CORS لحل مشكلة منع الطلبات بي�
 MONGO_URI = os.environ.get("MONGO_URI", "mongodb://mongodb:27017/")
 client = MongoClient(MONGO_URI)
 db = client["amazon_reviews"]
+
+JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY", "dev-jwt-secret-change-me")
+JWT_ACCESS_TOKEN_EXPIRES_MINUTES = int(os.environ.get("JWT_ACCESS_TOKEN_EXPIRES_MINUTES", "1440"))
+USERS_COLLECTION = db["users"]
+
+
+def _ensure_user_indexes():
+    try:
+        USERS_COLLECTION.create_index("email_key", unique=True)
+        USERS_COLLECTION.create_index("username_key", unique=True)
+    except Exception as exc:
+        logging.warning(f"Could not create user indexes: {exc}")
+
+
+def _base64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("utf-8")
+
+
+def _base64url_decode(data: str) -> bytes:
+    padding = "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(data + padding)
+
+
+def _create_access_token(payload: dict) -> str:
+    header = {"alg": "HS256", "typ": "JWT"}
+    header_segment = _base64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    payload_segment = _base64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{header_segment}.{payload_segment}".encode("utf-8")
+    signature = hmac.new(JWT_SECRET_KEY.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    signature_segment = _base64url_encode(signature)
+    return f"{header_segment}.{payload_segment}.{signature_segment}"
+
+
+def _decode_access_token(token: str) -> dict:
+    try:
+        header_segment, payload_segment, signature_segment = token.split(".")
+    except ValueError as exc:
+        raise ValueError("Invalid token format") from exc
+
+    signing_input = f"{header_segment}.{payload_segment}".encode("utf-8")
+    expected_signature = hmac.new(JWT_SECRET_KEY.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    provided_signature = _base64url_decode(signature_segment)
+    if not hmac.compare_digest(expected_signature, provided_signature):
+        raise ValueError("Invalid token signature")
+
+    payload = json.loads(_base64url_decode(payload_segment).decode("utf-8"))
+    exp = payload.get("exp")
+    if exp is not None and datetime.now(timezone.utc).timestamp() > float(exp):
+        raise ValueError("Token has expired")
+    return payload
+
+
+def _get_bearer_token():
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return None
+    token = auth_header.split(" ", 1)[1].strip()
+    return token or None
+
+
+def _format_datetime(value):
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat()
+    return value
+
+
+def _serialize_user(document):
+    if not document:
+        return None
+
+    return {
+        "id": str(document.get("_id")) if document.get("_id") is not None else None,
+        "username": document.get("username"),
+        "email": document.get("email"),
+        "full_name": document.get("full_name"),
+        "role": document.get("role", "user"),
+        "is_active": document.get("is_active", True),
+        "created_at": _format_datetime(document.get("created_at")),
+        "updated_at": _format_datetime(document.get("updated_at")),
+        "last_login": _format_datetime(document.get("last_login")),
+    }
+
+
+def _issue_access_token(user_document):
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(minutes=JWT_ACCESS_TOKEN_EXPIRES_MINUTES)
+    payload = {
+        "sub": str(user_document["_id"]),
+        "email": user_document.get("email"),
+        "username": user_document.get("username"),
+        "role": user_document.get("role", "user"),
+        "type": "access",
+        "iat": int(now.timestamp()),
+        "exp": int(expires_at.timestamp()),
+    }
+    return _create_access_token(payload), expires_at
+
+
+def _get_current_user_from_token():
+    token = _get_bearer_token()
+    if not token:
+        return None, (jsonify({"status": "error", "message": "Authorization header is required"}), 401)
+
+    try:
+        payload = _decode_access_token(token)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return None, (jsonify({"status": "error", "message": "Invalid or expired token", "error": str(exc)}), 401)
+
+    if payload.get("type") != "access":
+        return None, (jsonify({"status": "error", "message": "Invalid token type"}), 401)
+
+    try:
+        user_id = ObjectId(payload.get("sub"))
+    except Exception:
+        return None, (jsonify({"status": "error", "message": "Invalid token subject"}), 401)
+
+    user = USERS_COLLECTION.find_one({"_id": user_id, "is_active": True})
+    if not user:
+        return None, (jsonify({"status": "error", "message": "User not found or inactive"}), 401)
+
+    g.current_user = user
+    return user, None
+
+
+def require_access_token(view_function):
+    @wraps(view_function)
+    def wrapper(*args, **kwargs):
+        user, error_response = _get_current_user_from_token()
+        if error_response:
+            return error_response
+        return view_function(*args, **kwargs)
+
+    return wrapper
 
 # ── Spark model inference runtime ─────────────────────────────────────────────
 SPARK_MODELS_ROOT = "/models/trained_pipelines"
@@ -144,6 +286,154 @@ def online():
 @app.route('/offline')
 def offline():
     return render_template('offline.html')
+
+
+# ── API : authentication ─────────────────────────────────────────────────────
+@app.route('/api/auth/register', methods=['POST'])
+def api_register():
+    try:
+        payload = request.get_json(silent=True) or {}
+        username = (payload.get("username") or "").strip()
+        email = (payload.get("email") or "").strip().lower()
+        password = payload.get("password") or ""
+        full_name = (payload.get("full_name") or "").strip() or None
+
+        _ensure_user_indexes()
+
+        if not username:
+            return jsonify({"status": "error", "message": "username is required"}), 400
+        if not email or not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+            return jsonify({"status": "error", "message": "valid email is required"}), 400
+        if not password or len(password) < 6:
+            return jsonify({"status": "error", "message": "password must be at least 6 characters"}), 400
+
+        username_key = username.lower()
+        email_key = email.lower()
+
+        existing_user = USERS_COLLECTION.find_one({
+            "$or": [
+                {"email_key": email_key},
+                {"username_key": username_key},
+            ]
+        })
+        if existing_user:
+            return jsonify({
+                "status": "error",
+                "message": "username or email already exists"
+            }), 409
+
+        now = datetime.now(timezone.utc)
+        user_document = {
+            "username": username,
+            "username_key": username_key,
+            "email": email,
+            "email_key": email_key,
+            "password_hash": generate_password_hash(password),
+            "full_name": full_name,
+            "role": "user",
+            "is_active": True,
+            "created_at": now,
+            "updated_at": now,
+            "last_login": None,
+        }
+
+        inserted = USERS_COLLECTION.insert_one(user_document)
+        created_user = USERS_COLLECTION.find_one({"_id": inserted.inserted_id})
+        access_token, expires_at = _issue_access_token(created_user)
+
+        return jsonify({
+            "status": "success",
+            "message": "user registered successfully",
+            "token_type": "Bearer",
+            "access_token": access_token,
+            "expires_at": expires_at.isoformat(),
+            "user": _serialize_user(created_user),
+        }), 201
+    except Exception as e:
+        logging.error(f"Error registering user: {e}")
+        return jsonify({"status": "error", "message": "registration failed", "error": str(e)}), 500
+
+
+@app.route('/api/auth/login', methods=['POST'])
+def api_login():
+    try:
+        payload = request.get_json(silent=True) or {}
+        identifier = (payload.get("identifier") or payload.get("email") or payload.get("username") or "").strip()
+        password = payload.get("password") or ""
+
+        if not identifier:
+            return jsonify({"status": "error", "message": "identifier is required"}), 400
+        if not password:
+            return jsonify({"status": "error", "message": "password is required"}), 400
+
+        identifier_key = identifier.lower()
+        user = USERS_COLLECTION.find_one({
+            "$or": [
+                {"email_key": identifier_key},
+                {"username_key": identifier_key},
+            ]
+        })
+
+        if not user or not check_password_hash(user.get("password_hash", ""), password):
+            return jsonify({"status": "error", "message": "invalid credentials"}), 401
+
+        now = datetime.now(timezone.utc)
+        USERS_COLLECTION.update_one(
+            {"_id": user["_id"]},
+            {"$set": {"last_login": now, "updated_at": now}}
+        )
+        user = USERS_COLLECTION.find_one({"_id": user["_id"]})
+        access_token, expires_at = _issue_access_token(user)
+
+        return jsonify({
+            "status": "success",
+            "message": "login successful",
+            "token_type": "Bearer",
+            "access_token": access_token,
+            "expires_at": expires_at.isoformat(),
+            "user": _serialize_user(user),
+        }), 200
+    except Exception as e:
+        logging.error(f"Error logging in user: {e}")
+        return jsonify({"status": "error", "message": "login failed", "error": str(e)}), 500
+
+
+@app.route('/api/auth/me', methods=['GET'])
+@require_access_token
+def api_me():
+    return jsonify({
+        "status": "success",
+        "user": _serialize_user(getattr(g, "current_user", None)),
+    })
+
+
+@app.route('/api/users', methods=['GET'])
+@require_access_token
+def api_users():
+    try:
+        limit = request.args.get("limit", default=100, type=int)
+        if limit < 1:
+            limit = 1
+        if limit > 500:
+            limit = 500
+
+        users = list(USERS_COLLECTION.find(
+            {},
+            {
+                "password_hash": 0,
+                "username_key": 0,
+                "email_key": 0,
+            }
+        ).sort("created_at", -1).limit(limit))
+
+        return jsonify({
+            "status": "success",
+            "count": len(users),
+            "users": [_serialize_user(user) for user in users],
+        })
+    except Exception as e:
+        logging.error(f"Error fetching users: {e}")
+        return jsonify({"status": "error", "message": "could not fetch users", "error": str(e)}), 500
 
 # ── API : dernières prédictions streaming ────────────────────────────────────
 @app.route('/api/live')

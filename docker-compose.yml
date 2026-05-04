@@ -83,6 +83,8 @@ services:
       - ./models:/models
     environment:
       MONGO_URI: mongodb://mongodb:27017/amazon_reviews
+      JWT_SECRET_KEY: amazon_reviews_dev_jwt_secret
+      JWT_ACCESS_TOKEN_EXPIRES_MINUTES: 1440
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
 
   # ==================== SERVICES AIRFLOW ====================
