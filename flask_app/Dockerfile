@@ -1,22 +1,23 @@
-FROM python:3.9-slim
+FROM eclipse-temurin:17-jre-jammy
 
-# Install Java 17 runtime, procps and native libraries for Spark
+# Install Python and utilities needed by Flask/PySpark
 RUN apt-get update && apt-get install -y \
-    openjdk-17-jre-headless \
+    python3 \
+    python3-pip \
     procps \
     libsnappy1v5 \
     libc6 \
     libgcc1 && \
     rm -rf /var/lib/apt/lists/*
 
-ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+ENV JAVA_HOME=/opt/java/openjdk
 ENV PATH=${JAVA_HOME}/bin:${PATH}
 
 WORKDIR /app
 
 # Copy requirements and install dependencies
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip3 install --no-cache-dir -r requirements.txt
 
 # Copy the Flask application
 COPY . .
