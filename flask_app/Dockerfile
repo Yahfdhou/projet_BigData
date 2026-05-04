@@ -1,7 +1,10 @@
 FROM openjdk:11-jre-slim
 
-# Install Python
-RUN apt-get update && apt-get install -y python3.9 python3-pip && rm -rf /var/lib/apt/lists/*
+# Install Python and procps (ps is required by PySpark startup scripts)
+RUN apt-get update && apt-get install -y python3.9 python3-pip procps && rm -rf /var/lib/apt/lists/*
+
+ENV JAVA_HOME=/usr/local/openjdk-11
+ENV PATH=${JAVA_HOME}/bin:${PATH}
 
 WORKDIR /app
 
