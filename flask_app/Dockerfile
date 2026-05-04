@@ -10,6 +10,8 @@ RUN apt-get update && apt-get install -y \
     libgcc1 && \
     rm -rf /var/lib/apt/lists/*
 
+RUN ln -s /usr/bin/python3 /usr/bin/python
+
 ENV JAVA_HOME=/opt/java/openjdk
 ENV PATH=${JAVA_HOME}/bin:${PATH}
 
@@ -26,4 +28,4 @@ COPY . .
 EXPOSE 5000
 
 # Run the Flask app
-CMD ["python", "app.py"]
+CMD ["python3", "app.py"]
