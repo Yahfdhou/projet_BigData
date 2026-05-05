@@ -1251,7 +1251,16 @@ db["test_predictions"].insert_many(test_pandas.to_dict("records"))
 print(f"✅ {len(test_pandas):,} prédictions sauvegardées dans MongoDB (test_predictions)")
 
 db["best_model_info"].drop()
-db["best_model_info"].insert_one({
+
+def stringify_keys(obj):
+    """Recursively convert dictionary keys to strings for MongoDB compatibility."""
+    if isinstance(obj, dict):
+        return {str(k): stringify_keys(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [stringify_keys(x) for x in obj]
+    return obj
+
+best_model_doc = {
     "model_name":    best_name,
     "test_accuracy": best_accuracy,
     "test_f1":       best_f1,
@@ -1267,7 +1276,10 @@ db["best_model_info"].insert_one({
     },
     "saved_at":      datetime.datetime.utcnow().isoformat(),
     "spark_version": spark.version
-})
+}
+
+best_model_doc = stringify_keys(best_model_doc)
+db["best_model_info"].insert_one(best_model_doc)
 print("✅ Metadata du meilleur modèle sauvegardée (best_model_info)")
 
 client.close()
