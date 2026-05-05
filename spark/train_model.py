@@ -594,37 +594,42 @@ print("✅ Imports chargés avec succès.")
 # FONCTIONS AVANCEES POUR DESEQUILIBRE SEVERE
 # ============================================================
 
-def compute_exponential_weights(train_df):
+def build_under_sampled_train_df(train_df, label_col="label", seed=42):
     """
-    Calcule des poids EXPONENTIELS pour les classes minoritaires.
-    
-    Formule: w_i = (N / (K * n_i)) ** 1.5
-    
-    Cette formule beaucoup plus aggressive que linéaire:
-    - Pour classe dominante (80%): poids ≈ 0.5
-    - Pour classe minoritaire (8%): poids ≈ 5.0
-    
-    Impact: Le modèle devient beaucoup plus sensible aux erreurs sur minorités.
+    Sous-echantillonne la classe majoritaire pour equilibrer l'entraînement.
+
+    On conserve toutes les classes minoritaires et on reduit chaque classe
+    majoritaire a la taille de la plus petite classe presente.
     """
-    train_class_counts = train_df.groupBy("label").count().orderBy("label").collect()
-    total_train = sum(int(r["count"]) for r in train_class_counts)
-    num_classes = len(train_class_counts)
-    
-    class_weight_rows = []
-    print("\n📊 POIDS EXPONENTIELS (desequilibre severe):")
-    
-    for r in train_class_counts:
-        lbl = float(r["label"])
-        cnt = int(r["count"])
-        ratio = total_train / (num_classes * cnt) if cnt > 0 else 1.0
-        w = ratio ** 1.5  # EXPONENTIAL: beaucoup plus fort
-        
-        class_weight_rows.append((lbl, w))
-        pct = 100 * cnt / total_train
-        print(f"   label={int(lbl)} | count={cnt:,} ({pct:5.1f}%) | weight={w:.4f}")
-    
-    class_weight_df = spark.createDataFrame(class_weight_rows, ["label", "class_weight"])
-    return class_weight_df
+    class_counts = {
+        float(row[label_col]): int(row["count"])
+        for row in train_df.groupBy(label_col).count().collect()
+    }
+
+    if not class_counts:
+        return train_df
+
+    target_count = min(class_counts.values())
+    fractions = {
+        label: min(1.0, target_count / count) if count > 0 else 0.0
+        for label, count in class_counts.items()
+    }
+
+    print("\n📉 SOUS-ECHANTILLONNAGE PAR CLASSE (train):")
+    for label in sorted(class_counts):
+        count = class_counts[label]
+        fraction = fractions[label]
+        print(f"   label={int(label)} | count={count:,} | fraction={fraction:.4f}")
+
+    sampled_df = train_df.sampleBy(label_col, fractions=fractions, seed=seed)
+    sampled_df.cache()
+
+    sampled_counts = sampled_df.groupBy(label_col).count().orderBy(label_col).collect()
+    print("✅ Répartition après sous-échantillonnage :")
+    for row in sampled_counts:
+        print(f"   label={int(float(row[label_col]))} | count={int(row['count']):,}")
+
+    return sampled_df
 
 
 def optimize_decision_thresholds(val_preds_pd, metric_name="f1_macro"):
@@ -935,16 +940,11 @@ print("✅ Pipeline TF-IDF terminé.")
 
 
 # ============================================================
-# 7.1. CLASS WEIGHTS EXPONENTIELS (tres agressif sur minorites)
+# 7.1. SOUS-ECHANTILLONNAGE DU TRAIN SET
 # ============================================================
 
-class_weight_df = compute_exponential_weights(train_df)
-train_feat = train_feat.join(F.broadcast(class_weight_df), on="label", how="left")
-
-# Colonnes neutres sur val/test pour garder un schema homogene.
-val_feat = val_feat.withColumn("class_weight", lit(1.0))
-test_feat = test_feat.withColumn("class_weight", lit(1.0))
-print("✅ Poids exponentiels appliques au train set.")
+train_feat = build_under_sampled_train_df(train_feat)
+print("✅ Sous-échantillonnage appliqué au train set.")
 
 
 # ============================================================
@@ -1008,9 +1008,8 @@ print("✅ Fonction de metriques robustes chargee.")
 lr_advanced = LogisticRegression(
     featuresCol="features",
     labelCol="label",
-    weightCol="class_weight",  # CRUCIAL: utilise les poids exponentiels
     maxIter=2000,              # Augmente pour convergence
-    regParam=0.001,            # Tres petit (laisse les poids dominer)
+    regParam=0.001,            # Tres petit (laisse les features dominer)
     elasticNetParam=0.0,       # L2 regularization
     family="multinomial",
     standardization=True       # Normalise les features
@@ -1022,7 +1021,6 @@ lr_advanced = LogisticRegression(
 rf = RandomForestClassifier(
     featuresCol="features",
     labelCol="label",
-    weightCol="class_weight",
     numTrees=40,               # Beaucoup plus leger pour eviter OOM
     maxDepth=8,                # Arbres plus courts pour TF-IDF sparse
     maxBins=64,                # Moins de bins = moins de memoire
@@ -1058,7 +1056,7 @@ results       = {}
 trained_models = {}
 
 print("\n" + "="*70)
-print("PHASE D ENTRAINEMENT: MODELES AVANCES AVEC POIDS EXPONENTIELS")
+print("PHASE D ENTRAINEMENT: MODELES AVANCES AVEC SOUS-ECHANTILLONNAGE")
 print("="*70)
 
 for name, clf in classifiers.items():
