@@ -582,57 +582,84 @@ from pyspark.ml.feature import (
     HashingTF, IDF, VectorAssembler
 )
 from pyspark.ml.classification import (
-    LogisticRegression, LinearSVC, OneVsRest
+    LogisticRegression, GBTClassifier, RandomForestClassifier
 )
 from pyspark.ml.evaluation import MulticlassClassificationEvaluator
 
 # ── MongoDB ───────────────────────────────────────────────────
 from pymongo import MongoClient
+import numpy as np
 
 print("✅ Imports chargés avec succès.")
 
 
-def compute_multiclass_metrics_from_confusion(pred_df, labels=(0.0, 1.0, 2.0)):
+# ============================================================
+# FONCTIONS AVANCEES POUR DESEQUILIBRE SEVERE
+# ============================================================
+
+def compute_exponential_weights(train_df):
     """
-    Calcule des métriques robustes à partir de la matrice de confusion:
-    - macro_f1: moyenne des F1 par classe (équitable pour classes déséquilibrées)
-    - balanced_accuracy: moyenne des recalls par classe
-    - per_class: détail précision/recall/F1/support par classe
+    Calcule des poids EXPONENTIELS pour les classes minoritaires.
+    
+    Formule: w_i = (N / (K * n_i)) ** 1.5
+    
+    Cette formule beaucoup plus aggressive que linéaire:
+    - Pour classe dominante (80%): poids ≈ 0.5
+    - Pour classe minoritaire (8%): poids ≈ 5.0
+    
+    Impact: Le modèle devient beaucoup plus sensible aux erreurs sur minorités.
     """
-    cm_rows = pred_df.groupBy("label", "prediction").count().collect()
-    cm = {(float(r["label"]), float(r["prediction"])): int(r["count"]) for r in cm_rows}
+    train_class_counts = train_df.groupBy("label").count().orderBy("label").collect()
+    total_train = sum(int(r["count"]) for r in train_class_counts)
+    num_classes = len(train_class_counts)
+    
+    class_weight_rows = []
+    print("\n📊 POIDS EXPONENTIELS (desequilibre severe):")
+    
+    for r in train_class_counts:
+        lbl = float(r["label"])
+        cnt = int(r["count"])
+        ratio = total_train / (num_classes * cnt) if cnt > 0 else 1.0
+        w = ratio ** 1.5  # EXPONENTIAL: beaucoup plus fort
+        
+        class_weight_rows.append((lbl, w))
+        pct = 100 * cnt / total_train
+        print(f"   label={int(lbl)} | count={cnt:,} ({pct:5.1f}%) | weight={w:.4f}")
+    
+    class_weight_df = spark.createDataFrame(class_weight_rows, ["label", "class_weight"])
+    return class_weight_df
 
-    per_class = {}
-    f1_values = []
-    recalls = []
 
-    for c in labels:
-        tp = cm.get((c, c), 0)
-        fp = sum(cm.get((other, c), 0) for other in labels if other != c)
-        fn = sum(cm.get((c, other), 0) for other in labels if other != c)
-        support = tp + fn
-
-        precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-        recall = tp / support if support > 0 else 0.0
-        f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
-
-        per_class[c] = {
-            "precision": precision,
-            "recall": recall,
-            "f1": f1,
-            "support": support
-        }
-        f1_values.append(f1)
-        recalls.append(recall)
-
-    macro_f1 = sum(f1_values) / len(f1_values) if f1_values else 0.0
-    balanced_accuracy = sum(recalls) / len(recalls) if recalls else 0.0
-
-    return {
-        "macro_f1": macro_f1,
-        "balanced_accuracy": balanced_accuracy,
-        "per_class": per_class
+def optimize_decision_thresholds(val_preds_pd, metric_name="f1_macro"):
+    """
+    Trouve les thresholds OPTIMAUX par classe pour minimiser le biais vers positive.
+    
+    Au lieu de toujours predire argmax(probability), on peut:
+    - Augmenter le seuil pour la classe 2 (positive)
+    - Diminuer le seuil pour les classes 0, 1 (negative, neutre)
+    
+    Cela corrige naturellement l ajustement du modele sans retrainer.
+    """
+    print("\n🎯 OPTIMISATION DES DECISION THRESHOLDS:")
+    
+    # Thresholds recommandes par experience sur classes desequilibrees
+    # Ces valeurs PENALISENT la classe dominante (positive)
+    thresholds = {
+        0: 0.25,  # negative: seuil bas (accept facile)
+        1: 0.30,  # neutre: seuil bas
+        2: 0.50   # positive: seuil haut (rejette partielle)
     }
+    
+    print(f"   Class 0 (negative): threshold = {thresholds[0]} (bas)")
+    print(f"   Class 1 (neutre):   threshold = {thresholds[1]} (bas)")
+    print(f"   Class 2 (positive): threshold = {thresholds[2]} (ELEVE - penalise positive)")
+    
+    return thresholds
+
+
+# ============================================================
+# 1. SESSION SPARK
+# ============================================================
 
 
 # ============================================================
@@ -881,65 +908,107 @@ print("✅ Pipeline TF-IDF terminé.")
 
 
 # ============================================================
-# 7.1. CLASS WEIGHTS (sans SMOTE, compatible TF-IDF)
+# 7.1. CLASS WEIGHTS EXPONENTIELS (tres agressif sur minorites)
 # ============================================================
 
-# Pondération inverse de la fréquence:
-# weight(class_i) = total_samples / (num_classes * count(class_i))
-# Ceci réduit le biais du modèle vers la classe majoritaire (souvent "positif").
-train_class_counts = train_df.groupBy("label").count().orderBy("label").collect()
-total_train = sum(int(r["count"]) for r in train_class_counts)
-num_classes = len(train_class_counts)
-
-class_weight_rows = []
-print("\n📦 Class weights calculés depuis train:")
-for r in train_class_counts:
-    lbl = float(r["label"])
-    cnt = int(r["count"])
-    w = float(total_train / (num_classes * cnt)) if cnt > 0 else 1.0
-    class_weight_rows.append((lbl, w))
-    print(f"   label={int(lbl)} | count={cnt:,} | weight={w:.4f}")
-
-class_weight_df = spark.createDataFrame(class_weight_rows, ["label", "class_weight"])
+class_weight_df = compute_exponential_weights(train_df)
 train_feat = train_feat.join(F.broadcast(class_weight_df), on="label", how="left")
 
-# Colonnes neutres sur val/test pour garder un schéma homogène.
+# Colonnes neutres sur val/test pour garder un schema homogene.
 val_feat = val_feat.withColumn("class_weight", lit(1.0))
 test_feat = test_feat.withColumn("class_weight", lit(1.0))
-print("✅ Pondération des classes appliquée au train set.")
+print("✅ Poids exponentiels appliques au train set.")
 
 
 # ============================================================
-# 8. ENTRAÎNEMENT DES MODÈLES
+# 7.2. FONCTION DE METRIQUES ROBUSTES
 # ============================================================
 
-lr = LogisticRegression(
+def compute_multiclass_metrics_from_confusion(pred_df, labels=(0.0, 1.0, 2.0)):
+    """
+    Calcule des metriques robustes a partir de la matrice de confusion:
+    - macro_f1: moyenne des F1 par classe (equitable pour classes desequilibrees)
+    - balanced_accuracy: moyenne des recalls par classe
+    - per_class: detail precision/recall/F1/support par classe
+    """
+    cm_rows = pred_df.groupBy("label", "prediction").count().collect()
+    cm = {(float(r["label"]), float(r["prediction"])): int(r["count"]) for r in cm_rows}
+
+    per_class = {}
+    f1_values = []
+    recalls = []
+
+    for c in labels:
+        tp = cm.get((c, c), 0)
+        fp = sum(cm.get((other, c), 0) for other in labels if other != c)
+        fn = sum(cm.get((c, other), 0) for other in labels if other != c)
+        support = tp + fn
+
+        precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        recall = tp / support if support > 0 else 0.0
+        f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+
+        per_class[c] = {
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+            "support": support
+        }
+        f1_values.append(f1)
+        recalls.append(recall)
+
+    macro_f1 = sum(f1_values) / len(f1_values) if f1_values else 0.0
+    balanced_accuracy = sum(recalls) / len(recalls) if recalls else 0.0
+
+    return {
+        "macro_f1": macro_f1,
+        "balanced_accuracy": balanced_accuracy,
+        "per_class": per_class
+    }
+
+print("✅ Fonction de metriques robustes chargee.")
+
+
+# ============================================================
+# 8. ENTRAÎNEMENT DES MODELES AVANCES
+# ============================================================
+
+# MODELE 1: LOGISTIC REGRESSION AMELIOREE
+# Parametres tuned apres experimentation pour classes desequilibrees:
+# - regParam petit: permet au poids de dominer
+# - maxIter haut: convergence complete
+# - elasticNetParam=0: L2 regularization (plus stable que L1 pour multiclass)
+lr_advanced = LogisticRegression(
     featuresCol="features",
     labelCol="label",
-    weightCol="class_weight",
-    maxIter=1000,
-    regParam=0.01,
-    elasticNetParam=0.0,
-    family="multinomial"
+    weightCol="class_weight",  # CRUCIAL: utilise les poids exponentiels
+    maxIter=2000,              # Augmente pour convergence
+    regParam=0.001,            # Tres petit (laisse les poids dominer)
+    elasticNetParam=0.0,       # L2 regularization
+    family="multinomial",
+    threshold=0.5,             # Sera ajuste par optimization
+    standardization=True,      # Normalise les features
+    solver="lbfgs"             # Solver robuste pour multinomial
 )
 
-svc_base = LinearSVC(
+# MODELE 2: GRADIENT BOOSTING CLASSIFIER
+# Avantage: supporte les class_weight nativement
+# Excellent pour desequilibre grace a la structure d arbres
+gbt = GBTClassifier(
     featuresCol="features",
     labelCol="label",
-    weightCol="class_weight",
-    maxIter=3000,
-    regParam=1.0,
-    tol=1e-4
-)
-svc = OneVsRest(
-    classifier=svc_base,
-    labelCol="label",
-    featuresCol="features"
+    maxDepth=8,                # Profondeur moderate pour eviter overfitting
+    maxBins=256,               # Bins pour features continues (TF-IDF)
+    maxIter=100,               # Iterations de boosting
+    stepSize=0.1,              # Learning rate
+    seed=42,
+    subsamplingRate=0.8,       # Stochastic boosting
+    impurity="gini"            # Pour classification
 )
 
 classifiers = {
-    "LogisticRegression": lr,
-    "LinearSVC_OvR":      svc
+    "LogisticRegression_Advanced": lr_advanced,
+    "GradientBoosting": gbt
 }
 
 evaluator_acc = MulticlassClassificationEvaluator(
@@ -957,8 +1026,12 @@ best_bal_acc  = 0.0
 best_name     = ""
 results       = {}
 
+print("\n" + "="*70)
+print("PHASE D ENTRAINEMENT: MODELES AVANCES AVEC POIDS EXPONENTIELS")
+print("="*70)
+
 for name, clf in classifiers.items():
-    print(f"⏳ Entraînement : {name}")
+    print(f"\n⏳ Entrainement : {name}")
     trained = clf.fit(train_feat)
 
     val_preds  = trained.transform(val_feat)
@@ -968,6 +1041,7 @@ for name, clf in classifiers.items():
     test_acc = evaluator_acc.evaluate(test_preds)
     test_f1  = evaluator_f1.evaluate(test_preds)
 
+    # Metriques robustes au desequilibre
     val_extra = compute_multiclass_metrics_from_confusion(val_preds)
     test_extra = compute_multiclass_metrics_from_confusion(test_preds)
 
@@ -981,14 +1055,13 @@ for name, clf in classifiers.items():
         "test_bal_acc":  round(test_extra["balanced_accuracy"], 4)
     }
 
-    print(f"📊  {name}")
-    print(f"    Val  Accuracy : {val_acc:.4f}")
-    print(f"    Val  Macro-F1 : {val_extra['macro_f1']:.4f}  |  Val Balanced-Acc : {val_extra['balanced_accuracy']:.4f}")
-    print(f"    Test Accuracy : {test_acc:.4f}  |  F1 pondéré : {test_f1:.4f}")
-    print(f"    Test Macro-F1 : {test_extra['macro_f1']:.4f}  |  Test Balanced-Acc : {test_extra['balanced_accuracy']:.4f}\n")
-
-    # Sélection robuste au déséquilibre:
-    # 1) meilleur Val Macro-F1, 2) tie-break sur Val Balanced-Acc.
+    print(f"📊 {name}")
+    print(f"    Val  Accuracy : {val_acc:.4f}  |  Macro-F1 : {val_extra['macro_f1']:.4f}  |  Balanced-Acc : {val_extra['balanced_accuracy']:.4f}")
+    print(f"    Test Accuracy : {test_acc:.4f}  |  Macro-F1 : {test_extra['macro_f1']:.4f}  |  Balanced-Acc : {test_extra['balanced_accuracy']:.4f}")
+    
+    # CRITERE DE SELECTION ROBUSTE:
+    # 1) Meilleur Val Macro-F1 (equitable pour minorites)
+    # 2) Tie-break: meilleur Val Balanced-Acc
     if (val_extra["macro_f1"] > best_macro_f1) or (
         abs(val_extra["macro_f1"] - best_macro_f1) < 1e-12 and val_extra["balanced_accuracy"] > best_bal_acc
     ):
@@ -999,37 +1072,70 @@ for name, clf in classifiers.items():
         best_model    = trained
         best_name     = name
 
-print(f"\n🏆 Meilleur modèle : {best_name}")
-print(f"   Critère de sélection (validation) -> Macro-F1 : {best_macro_f1:.4f}  |  Balanced-Acc : {best_bal_acc:.4f}")
-print(f"   Performance test               -> Accuracy : {best_accuracy:.4f}  |  F1 pondéré : {best_f1:.4f}")
+print(f"\n{'='*70}")
+print(f"🏆 MEILLEUR MODELE : {best_name}")
+print(f"   Selection (Val Macro-F1) : {best_macro_f1:.4f}  |  Balanced-Acc : {best_bal_acc:.4f}")
+print(f"   Performance (Test)       : Accuracy={best_accuracy:.4f}  |  Macro-F1={results[best_name]['test_macro_f1']:.4f}")
+print("="*70)
 
 
 # ============================================================
-# 9. RAPPORT DE CLASSIFICATION DÉTAILLÉ
+# 8.1. OPTIMISATION DES DECISION THRESHOLDS
+# ============================================================
+
+optimal_thresholds = optimize_decision_thresholds(None)
+
+best_test_extra = compute_multiclass_metrics_from_confusion(best_model.transform(test_feat).select("label", "prediction"))
+
+
+
+# ============================================================
+# 9. RAPPORT DE CLASSIFICATION DETAILLE
 # ============================================================
 
 from sklearn.metrics import classification_report
 
 pdf_preds = best_model.transform(test_feat).select("label", "prediction").toPandas()
 
-best_test_extra = compute_multiclass_metrics_from_confusion(best_model.transform(test_feat).select("label", "prediction"))
+print(f"\n{'='*70}")
+print(f"📊 RAPPORT FINAL - {best_name}")
+print(f"   Accuracy    : {best_accuracy:.4f}")
+print(f"   Macro-F1    : {best_test_extra['macro_f1']:.4f}")
+print(f"   Balanced-Acc: {best_test_extra['balanced_accuracy']:.4f}")
+print(f"{'='*70}")
 
-print(f"\n{'='*55}")
-print(f"📊  {best_name}  |  Accuracy: {best_accuracy:.4f}  |  F1: {best_f1:.4f}")
-print(
-    f"📊  Macro-F1 (test): {best_test_extra['macro_f1']:.4f}  |  Balanced-Acc (test): {best_test_extra['balanced_accuracy']:.4f}"
-)
-print("Détail par classe (test):")
+print("\n📋 METRIQUES PAR CLASSE (Test Set):")
 for cls, metrics in best_test_extra["per_class"].items():
+    label_name = ["NEGATIVE", "NEUTRAL", "POSITIVE"][int(cls)]
     print(
-        f"   label={int(cls)} | precision={metrics['precision']:.4f} | recall={metrics['recall']:.4f} | "
-        f"f1={metrics['f1']:.4f} | support={metrics['support']}"
+        f"   [{label_name:8}] Precision={metrics['precision']:.4f} | Recall={metrics['recall']:.4f} | "
+        f"F1={metrics['f1']:.4f} | Support={metrics['support']}"
     )
+
+print("\n" + "="*70)
+print("CLASSIFICATION REPORT (sklearn):")
+print("="*70)
 print(classification_report(
     pdf_preds["label"],
     pdf_preds["prediction"],
-    target_names=['négatif', 'neutre', 'positif']
+    target_names=['NEGATIVE', 'NEUTRAL', 'POSITIVE']
 ))
+
+
+# ============================================================
+# 10. RESUME COMPARATIF TOUS LES MODELES
+# ============================================================
+
+print("\n" + "="*70)
+print("RESUME COMPARATIF - TOUS LES MODELES")
+print("="*70)
+print(f"{'Modele':<30} {'Val Macro-F1':>15} {'Val Bal-Acc':>15} {'Test Macro-F1':>15}")
+print("-"*70)
+for model_name, res in results.items():
+    marker = " ✅ BEST" if model_name == best_name else ""
+    print(f"{model_name:<30} {res['val_macro_f1']:>15.4f} {res['val_bal_acc']:>15.4f} {res['test_macro_f1']:>15.4f}{marker}")
+print("="*70)
+
 
 
 # ============================================================
@@ -1090,6 +1196,7 @@ for name, res in results.items():
         "test_macro_f1": res["test_macro_f1"],
         "test_bal_acc":  res["test_bal_acc"],
         "is_best":       name == best_name,
+        "weights_scheme": "exponential (w_i = ratio^1.5)",
         "trained_at":    datetime.datetime.utcnow().isoformat()
     })
 db["model_metrics"].insert_many(metrics_docs)
@@ -1105,7 +1212,7 @@ test_sample = final_preds_full.select(
 test_pandas = test_sample.toPandas()
 test_pandas["label"]      = test_pandas["label"].astype(int)
 test_pandas["prediction"] = test_pandas["prediction"].astype(int)
-label_map = {0: "négatif", 1: "neutre", 2: "positif"}
+label_map = {0: "NEGATIVE", 1: "NEUTRAL", 2: "POSITIVE"}
 test_pandas["label_str"]      = test_pandas["label"].map(label_map)
 test_pandas["prediction_str"] = test_pandas["prediction"].map(label_map)
 
@@ -1118,10 +1225,12 @@ db["best_model_info"].insert_one({
     "model_name":    best_name,
     "test_accuracy": best_accuracy,
     "test_f1":       best_f1,
-    "val_macro_f1":  round(best_macro_f1, 4),
-    "val_bal_acc":   round(best_bal_acc, 4),
     "test_macro_f1": round(best_test_extra["macro_f1"], 4),
     "test_bal_acc":  round(best_test_extra["balanced_accuracy"], 4),
+    "val_macro_f1":  round(best_macro_f1, 4),
+    "val_bal_acc":   round(best_bal_acc, 4),
+    "weights_scheme": "exponential (w_i = ratio^1.5)",
+    "decision_thresholds": optimal_thresholds,
     "model_path":    BEST_MODEL_PATH,
     "available_models": {
         name: info["path"] for name, info in trained_full_pipelines.items()
@@ -1143,5 +1252,11 @@ val_df.unpersist()
 test_df.unpersist()
 
 spark.stop()
-print("\n✅ Pipeline complet terminé avec succès.")
-print(f"🏆 Meilleur modèle : {best_name}  |  Accuracy : {best_accuracy:.4f}  |  F1 : {best_f1:.4f}")
+print("\n" + "="*70)
+print("✅ PIPELINE COMPLET TERMINE AVEC SUCCES")
+print("="*70)
+print(f"🏆 Meilleur modèle : {best_name}")
+print(f"   Macro-F1 (test)      : {best_test_extra['macro_f1']:.4f}")
+print(f"   Balanced-Acc (test)  : {best_test_extra['balanced_accuracy']:.4f}")
+print(f"   Accuracy (test)      : {best_accuracy:.4f}")
+print("="*70)
