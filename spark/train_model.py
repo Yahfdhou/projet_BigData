@@ -1023,13 +1023,15 @@ rf = RandomForestClassifier(
     featuresCol="features",
     labelCol="label",
     weightCol="class_weight",
-    numTrees=250,              # Plus d'arbres = meilleure stabilite
-    maxDepth=18,               # Profondeur controlee pour eviter overfitting
-    maxBins=256,               # Bins pour features continues (TF-IDF)
+    numTrees=40,               # Beaucoup plus leger pour eviter OOM
+    maxDepth=8,                # Arbres plus courts pour TF-IDF sparse
+    maxBins=64,                # Moins de bins = moins de memoire
     featureSubsetStrategy="sqrt",
     seed=42,
     impurity="gini",
-    subsamplingRate=0.85
+    subsamplingRate=0.7,
+    minInstancesPerNode=10,
+    minInfoGain=1e-4
 )
 
 classifiers = {
