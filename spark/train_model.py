@@ -516,8 +516,6 @@ print("\n✅ Pipeline complet terminé avec succès.")
 print(f"🏆 Meilleur modèle : {best_name}  |  Accuracy : {best_accuracy:.4f}  |  F1 : {best_f1:.4f}")
 
 """
-
-
 import re
 import unicodedata
 import os
@@ -573,7 +571,7 @@ except Exception:
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.functions import col, when, udf, coalesce, lit
-from pyspark.sql.types import StringType
+from pyspark.sql.types import StringType, DoubleType
 
 from pyspark.ml import Pipeline
 from pyspark.ml.feature import (
@@ -581,7 +579,7 @@ from pyspark.ml.feature import (
     HashingTF, IDF, VectorAssembler
 )
 from pyspark.ml.classification import (
-    LogisticRegression, GBTClassifier, RandomForestClassifier
+    LogisticRegression, RandomForestClassifier
 )
 from pyspark.ml.evaluation import MulticlassClassificationEvaluator
 
@@ -654,6 +652,36 @@ def optimize_decision_thresholds(val_preds_pd, metric_name="f1_macro"):
     print(f"   Class 2 (positive): threshold = {thresholds[2]} (ELEVE - penalise positive)")
     
     return thresholds
+
+
+def apply_thresholds_to_predictions(pred_df, thresholds, output_col="prediction_adj"):
+    """
+    Applique un ajustement de decision base sur les probabilites:
+    score_i = proba_i / threshold_i puis argmax(score_i)
+    """
+    safe_thresholds = {int(k): float(v) for k, v in thresholds.items()}
+
+    def _predict_with_thresholds(probability):
+        if probability is None:
+            return None
+        probs = list(probability)
+        if len(probs) == 0:
+            return None
+
+        best_idx = 0
+        best_score = -1.0
+        for i, p in enumerate(probs):
+            t = safe_thresholds.get(i, 1.0)
+            score = float(p) / max(float(t), 1e-9)
+            if score > best_score:
+                best_score = score
+                best_idx = i
+        return float(best_idx)
+
+    threshold_udf = udf(_predict_with_thresholds, DoubleType())
+    out_df = pred_df.withColumn(output_col, threshold_udf(col("probability")))
+    # Fallback defensif si probability indisponible.
+    return out_df.withColumn(output_col, coalesce(col(output_col), col("prediction").cast("double")))
 
 
 # ============================================================
@@ -930,8 +958,8 @@ def compute_multiclass_metrics_from_confusion(pred_df, labels=(0.0, 1.0, 2.0)):
     - balanced_accuracy: moyenne des recalls par classe
     - per_class: detail precision/recall/F1/support par classe
     """
-    cm_rows = pred_df.groupBy("label", "prediction").count().collect()
-    cm = {(float(r["label"]), float(r["prediction"])): int(r["count"]) for r in cm_rows}
+    cm_rows = pred_df.groupBy("label", "prediction_adj").count().collect()
+    cm = {(float(r["label"]), float(r["prediction_adj"])): int(r["count"]) for r in cm_rows}
 
     per_class = {}
     f1_values = []
@@ -985,36 +1013,37 @@ lr_advanced = LogisticRegression(
     regParam=0.001,            # Tres petit (laisse les poids dominer)
     elasticNetParam=0.0,       # L2 regularization
     family="multinomial",
-    threshold=0.5,             # Sera ajuste par optimization
-    standardization=True,      # Normalise les features
-    solver="lbfgs"             # Solver robuste pour multinomial
+    standardization=True       # Normalise les features
 )
 
-# MODELE 2: GRADIENT BOOSTING CLASSIFIER
-# Avantage: supporte les class_weight nativement
-# Excellent pour desequilibre grace a la structure d arbres
-gbt = GBTClassifier(
+# MODELE 2: RANDOM FOREST CLASSIFIER
+# IMPORTANT: GBTClassifier dans Spark est principalement adapte au binaire.
+# Pour 3 classes, RandomForest reste compatible et robuste.
+rf = RandomForestClassifier(
     featuresCol="features",
     labelCol="label",
-    maxDepth=8,                # Profondeur moderate pour eviter overfitting
+    weightCol="class_weight",
+    numTrees=250,              # Plus d'arbres = meilleure stabilite
+    maxDepth=18,               # Profondeur controlee pour eviter overfitting
     maxBins=256,               # Bins pour features continues (TF-IDF)
-    maxIter=100,               # Iterations de boosting
-    stepSize=0.1,              # Learning rate
+    featureSubsetStrategy="sqrt",
     seed=42,
-    subsamplingRate=0.8,       # Stochastic boosting
-    impurity="gini"            # Pour classification
+    impurity="gini",
+    subsamplingRate=0.85
 )
 
 classifiers = {
     "LogisticRegression_Advanced": lr_advanced,
-    "GradientBoosting": gbt
+    "RandomForest": rf
 }
 
+optimal_thresholds = optimize_decision_thresholds(None)
+
 evaluator_acc = MulticlassClassificationEvaluator(
-    labelCol="label", predictionCol="prediction", metricName="accuracy"
+    labelCol="label", predictionCol="prediction_adj", metricName="accuracy"
 )
 evaluator_f1 = MulticlassClassificationEvaluator(
-    labelCol="label", predictionCol="prediction", metricName="f1"
+    labelCol="label", predictionCol="prediction_adj", metricName="f1"
 )
 
 best_model    = None
@@ -1033,8 +1062,10 @@ for name, clf in classifiers.items():
     print(f"\n⏳ Entrainement : {name}")
     trained = clf.fit(train_feat)
 
-    val_preds  = trained.transform(val_feat)
-    test_preds = trained.transform(test_feat)
+    val_preds_raw  = trained.transform(val_feat)
+    test_preds_raw = trained.transform(test_feat)
+    val_preds  = apply_thresholds_to_predictions(val_preds_raw, optimal_thresholds)
+    test_preds = apply_thresholds_to_predictions(test_preds_raw, optimal_thresholds)
 
     val_acc  = evaluator_acc.evaluate(val_preds)
     test_acc = evaluator_acc.evaluate(test_preds)
@@ -1082,9 +1113,8 @@ print("="*70)
 # 8.1. OPTIMISATION DES DECISION THRESHOLDS
 # ============================================================
 
-optimal_thresholds = optimize_decision_thresholds(None)
-
-best_test_extra = compute_multiclass_metrics_from_confusion(best_model.transform(test_feat).select("label", "prediction"))
+best_test_preds = apply_thresholds_to_predictions(best_model.transform(test_feat), optimal_thresholds)
+best_test_extra = compute_multiclass_metrics_from_confusion(best_test_preds.select("label", "prediction_adj"))
 
 
 
@@ -1094,7 +1124,7 @@ best_test_extra = compute_multiclass_metrics_from_confusion(best_model.transform
 
 from sklearn.metrics import classification_report
 
-pdf_preds = best_model.transform(test_feat).select("label", "prediction").toPandas()
+pdf_preds = best_test_preds.select("label", col("prediction_adj").alias("prediction")).toPandas()
 
 print(f"\n{'='*70}")
 print(f"📊 RAPPORT FINAL - {best_name}")
@@ -1201,11 +1231,14 @@ for name, res in results.items():
 db["model_metrics"].insert_many(metrics_docs)
 print("✅ Métriques sauvegardées dans MongoDB (model_metrics)")
 
-final_preds_full = best_full_pipeline_model.transform(test_df)
+final_preds_full_raw = best_full_pipeline_model.transform(test_df)
+final_preds_full = apply_thresholds_to_predictions(final_preds_full_raw, optimal_thresholds)
 
 test_sample = final_preds_full.select(
     "Id", "ProductId", "UserId", "Score",
-    "Text", "Summary", "Time", "label", "prediction"
+    "Text", "Summary", "Time", "label",
+    col("prediction").alias("prediction_raw"),
+    col("prediction_adj").alias("prediction")
 ).limit(10000)
 
 test_pandas = test_sample.toPandas()
@@ -1259,3 +1292,4 @@ print(f"   Macro-F1 (test)      : {best_test_extra['macro_f1']:.4f}")
 print(f"   Balanced-Acc (test)  : {best_test_extra['balanced_accuracy']:.4f}")
 print(f"   Accuracy (test)      : {best_accuracy:.4f}")
 print("="*70)
+
