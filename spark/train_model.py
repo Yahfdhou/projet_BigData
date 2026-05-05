@@ -582,7 +582,7 @@ from pyspark.ml.feature import (
     HashingTF, IDF, VectorAssembler, PCA, StandardScaler
 )
 from pyspark.ml.classification import (
-    LogisticRegression, RandomForestClassifier
+    LogisticRegression, NaiveBayes, DecisionTreeClassifier
 )
 from pyspark.ml.evaluation import MulticlassClassificationEvaluator
 
@@ -1162,26 +1162,32 @@ lr_advanced = LogisticRegression(
     standardization=True       # Normalise les features
 )
 
-# MODELE 2: RANDOM FOREST CLASSIFIER
-# IMPORTANT: GBTClassifier dans Spark est principalement adapte au binaire.
-# Pour 3 classes, RandomForest reste compatible et robuste.
-rf = RandomForestClassifier(
+# MODELE 2: NAIVE BAYES CLASSIFIER
+# Adapté aux features non négatives produites par TF-IDF + standardisation sans centrage.
+nb = NaiveBayes(
     featuresCol="features",
     labelCol="label",
-    numTrees=40,               # Beaucoup plus leger pour eviter OOM
-    maxDepth=8,                # Arbres plus courts pour TF-IDF sparse
-    maxBins=64,                # Moins de bins = moins de memoire
-    featureSubsetStrategy="sqrt",
     seed=42,
-    impurity="gini",
-    subsamplingRate=0.7,
-    minInstancesPerNode=10,
+    modelType="multinomial",
+    smoothing=1.0
+)
+
+# MODELE 3: DECISION TREE CLASSIFIER
+# Plus interpretable, mais souvent plus sensible au sur-apprentissage.
+dt = DecisionTreeClassifier(
+    featuresCol="features",
+    labelCol="label",
+    seed=42,
+    maxDepth=12,
+    maxBins=64,
+    minInstancesPerNode=20,
     minInfoGain=1e-4
 )
 
 classifiers = {
     "LogisticRegression_Advanced": lr_advanced,
-    "RandomForest": rf
+    "NaiveBayes": nb,
+    "DecisionTree": dt
 }
 
 optimal_thresholds = optimize_decision_thresholds(None)
