@@ -71,7 +71,7 @@ from pymongo import MongoClient
 
 print("✅ Imports chargés avec succès.")
 
-BALANCING_STRATEGY = os.getenv("BALANCING_STRATEGY", "undersample").strip().lower()
+BALANCING_STRATEGY = "undersample"
 
 
 # ============================================================
