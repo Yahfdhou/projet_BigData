@@ -578,7 +578,7 @@ from pyspark.sql.types import StringType, DoubleType
 from pyspark.ml import Pipeline, PipelineModel
 from pyspark.ml.feature import (
     RegexTokenizer, StopWordsRemover,
-    HashingTF, IDF, VectorAssembler
+    HashingTF, IDF, VectorAssembler, PCA
 )
 from pyspark.ml.classification import (
     LogisticRegression, RandomForestClassifier
@@ -1023,6 +1023,30 @@ train_feat = feat_model.transform(train_df)
 val_feat   = feat_model.transform(val_df)
 test_feat  = feat_model.transform(test_df)
 print("✅ Pipeline TF-IDF terminé.")
+
+
+# ============================================================
+# 7.0. APPLICATION DE PCA (Reduction de dimensionalite)
+# ============================================================
+
+pca = PCA(
+    inputCol="features",
+    outputCol="features_pca",
+    k=200  # Reduction a 200 dimensions (au lieu de 11000+)
+)
+
+print("⏳ Ajustement et application de PCA...")
+pca_model = pca.fit(train_feat)
+train_feat = pca_model.transform(train_feat)
+val_feat   = pca_model.transform(val_feat)
+test_feat  = pca_model.transform(test_feat)
+
+# Renommer la colonne PCA en "features" pour garder la compatibilite avec les modeles
+train_feat = train_feat.drop("features").withColumnRenamed("features_pca", "features")
+val_feat   = val_feat.drop("features").withColumnRenamed("features_pca", "features")
+test_feat  = test_feat.drop("features").withColumnRenamed("features_pca", "features")
+
+print(f"✅ PCA appliquee : reduction de ~11000 dimensions a 200 dimensions.")
 
 
 # ============================================================
