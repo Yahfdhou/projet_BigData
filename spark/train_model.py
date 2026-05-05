@@ -573,7 +573,7 @@ from pyspark.sql import functions as F
 from pyspark.sql.functions import col, when, udf, coalesce, lit
 from pyspark.sql.types import StringType, DoubleType
 
-from pyspark.ml import Pipeline
+from pyspark.ml import Pipeline, PipelineModel
 from pyspark.ml.feature import (
     RegexTokenizer, StopWordsRemover,
     HashingTF, IDF, VectorAssembler
@@ -1055,6 +1055,7 @@ best_macro_f1 = -1.0
 best_bal_acc  = 0.0
 best_name     = ""
 results       = {}
+trained_models = {}
 
 print("\n" + "="*70)
 print("PHASE D ENTRAINEMENT: MODELES AVANCES AVEC POIDS EXPONENTIELS")
@@ -1063,6 +1064,7 @@ print("="*70)
 for name, clf in classifiers.items():
     print(f"\n⏳ Entrainement : {name}")
     trained = clf.fit(train_feat)
+    trained_models[name] = trained
 
     val_preds_raw  = trained.transform(val_feat)
     test_preds_raw = trained.transform(test_feat)
@@ -1185,14 +1187,8 @@ os.makedirs(MODELS_ROOT_PATH, exist_ok=True)
 
 trained_full_pipelines = {}
 for model_name, clf in classifiers.items():
-    print(f"⏳ Réentraînement du pipeline complet ({model_name}) pour sauvegarde...")
-    full_pipeline = Pipeline(stages=[
-        tok_text, sw_text, htf_text, idf_text,
-        tok_sum,  sw_sum,  htf_sum,  idf_sum,
-        assembler,
-        clf
-    ])
-    full_pipeline_model = full_pipeline.fit(train_df)
+    print(f"⏳ Construction du pipeline complet sauvegardé ({model_name})...")
+    full_pipeline_model = PipelineModel(stages=feat_model.stages + [trained_models[model_name]])
     model_save_path = f"{MODELS_ROOT_PATH}/{model_name}"
     full_pipeline_model.write().overwrite().save(model_save_path)
     trained_full_pipelines[model_name] = {
