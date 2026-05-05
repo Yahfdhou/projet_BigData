@@ -578,7 +578,7 @@ from pyspark.sql.types import StringType, DoubleType
 from pyspark.ml import Pipeline, PipelineModel
 from pyspark.ml.feature import (
     RegexTokenizer, StopWordsRemover,
-    HashingTF, IDF, VectorAssembler, PCA
+    HashingTF, IDF, VectorAssembler, PCA, StandardScaler
 )
 from pyspark.ml.classification import (
     LogisticRegression, RandomForestClassifier
@@ -1026,7 +1026,32 @@ print("✅ Pipeline TF-IDF terminé.")
 
 
 # ============================================================
-# 7.0. APPLICATION DE PCA (Reduction de dimensionalite)
+# 7.0. STANDARDISATION (Normalisation des features)
+# ============================================================
+
+scaler = StandardScaler(
+    inputCol="features",
+    outputCol="features_scaled",
+    withMean=True,
+    withStd=True
+)
+
+print("⏳ Standardisation des features...")
+scaler_model = scaler.fit(train_feat)
+train_feat = scaler_model.transform(train_feat)
+val_feat   = scaler_model.transform(val_feat)
+test_feat  = scaler_model.transform(test_feat)
+
+# Renommer la colonne scaled en "features" pour PCA
+train_feat = train_feat.drop("features").withColumnRenamed("features_scaled", "features")
+val_feat   = val_feat.drop("features").withColumnRenamed("features_scaled", "features")
+test_feat  = test_feat.drop("features").withColumnRenamed("features_scaled", "features")
+
+print("✅ Features standardisees.")
+
+
+# ============================================================
+# 7.1. APPLICATION DE PCA (Reduction de dimensionalite)
 # ============================================================
 
 pca = PCA(
@@ -1050,7 +1075,7 @@ print(f"✅ PCA appliquee : reduction de ~11000 dimensions a 200 dimensions.")
 
 
 # ============================================================
-# 7.1. REEQUILIBRAGE DU TRAIN SET (configurable)
+# 7.2. REEQUILIBRAGE DU TRAIN SET (configurable)
 # ============================================================
 
 if BALANCING_STRATEGY == "undersample":
