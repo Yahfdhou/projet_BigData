@@ -286,13 +286,13 @@ print(f"Train : {train_df.count():,} | Val : {val_df.count():,} | Test : {test_d
 tok_text = RegexTokenizer(inputCol="clean_text",    outputCol="words_text",    pattern="\\W")
 sw_text  = StopWordsRemover(inputCol="words_text",  outputCol="filtered_text",
                              stopWords=list(CUSTOM_STOPWORDS))
-htf_text = HashingTF(inputCol="filtered_text",      outputCol="raw_text",      numFeatures=8000)
+htf_text = HashingTF(inputCol="filtered_text",      outputCol="raw_text",      numFeatures=3000)
 idf_text = IDF(inputCol="raw_text",                 outputCol="feat_text",     minDocFreq=5)
 
 tok_sum  = RegexTokenizer(inputCol="clean_summary", outputCol="words_sum",     pattern="\\W")
 sw_sum   = StopWordsRemover(inputCol="words_sum",   outputCol="filtered_sum",
                              stopWords=list(CUSTOM_STOPWORDS))
-htf_sum  = HashingTF(inputCol="filtered_sum",       outputCol="raw_sum",       numFeatures=3000)
+htf_sum  = HashingTF(inputCol="filtered_sum",       outputCol="raw_sum",       numFeatures=1000)
 idf_sum  = IDF(inputCol="raw_sum",                  outputCol="feat_sum",      minDocFreq=3)
 
 assembler = VectorAssembler(
@@ -518,6 +518,7 @@ print("\n✅ Pipeline complet terminé avec succès.")
 print(f"🏆 Meilleur modèle : {best_name}  |  Accuracy : {best_accuracy:.4f}  |  F1 : {best_f1:.4f}")
 
 """
+
 import re
 import unicodedata
 import os
@@ -1026,13 +1027,32 @@ print("✅ Pipeline TF-IDF terminé.")
 
 
 # ============================================================
-# 7.0. STANDARDISATION (Normalisation des features)
+# 7.0. REEQUILIBRAGE DU TRAIN SET (configurable)
+# ============================================================
+
+if BALANCING_STRATEGY == "undersample":
+    train_feat = build_under_sampled_train_df(train_feat)
+    print("✅ Sous-échantillonnage appliqué au train set.")
+elif BALANCING_STRATEGY == "oversample":
+    train_feat = build_over_sampled_train_df(train_feat)
+    print("✅ Sur-échantillonnage appliqué au train set.")
+elif BALANCING_STRATEGY == "none":
+    print("ℹ️  Aucun rééquilibrage appliqué au train set (BALANCING_STRATEGY=none).")
+else:
+    print(f"⚠️  BALANCING_STRATEGY inconnu: {BALANCING_STRATEGY}. Fallback -> undersample")
+    train_feat = build_under_sampled_train_df(train_feat)
+    BALANCING_STRATEGY = "undersample"
+    print("✅ Sous-échantillonnage appliqué au train set.")
+
+
+# ============================================================
+# 7.1. STANDARDISATION (Normalisation des features)
 # ============================================================
 
 scaler = StandardScaler(
     inputCol="features",
     outputCol="features_scaled",
-    withMean=True,
+    withMean=False,
     withStd=True
 )
 
@@ -1051,7 +1071,7 @@ print("✅ Features standardisees.")
 
 
 # ============================================================
-# 7.1. APPLICATION DE PCA (Reduction de dimensionalite)
+# 7.2. APPLICATION DE PCA (Reduction de dimensionalite)
 # ============================================================
 
 pca = PCA(
@@ -1071,26 +1091,7 @@ train_feat = train_feat.drop("features").withColumnRenamed("features_pca", "feat
 val_feat   = val_feat.drop("features").withColumnRenamed("features_pca", "features")
 test_feat  = test_feat.drop("features").withColumnRenamed("features_pca", "features")
 
-print(f"✅ PCA appliquee : reduction de ~11000 dimensions a 200 dimensions.")
-
-
-# ============================================================
-# 7.2. REEQUILIBRAGE DU TRAIN SET (configurable)
-# ============================================================
-
-if BALANCING_STRATEGY == "undersample":
-    train_feat = build_under_sampled_train_df(train_feat)
-    print("✅ Sous-échantillonnage appliqué au train set.")
-elif BALANCING_STRATEGY == "oversample":
-    train_feat = build_over_sampled_train_df(train_feat)
-    print("✅ Sur-échantillonnage appliqué au train set.")
-elif BALANCING_STRATEGY == "none":
-    print("ℹ️  Aucun rééquilibrage appliqué au train set (BALANCING_STRATEGY=none).")
-else:
-    print(f"⚠️  BALANCING_STRATEGY inconnu: {BALANCING_STRATEGY}. Fallback -> undersample")
-    train_feat = build_under_sampled_train_df(train_feat)
-    BALANCING_STRATEGY = "undersample"
-    print("✅ Sous-échantillonnage appliqué au train set.")
+print(f"✅ PCA appliquée : réduction des features à 200 dimensions.")
 
 
 # ============================================================
