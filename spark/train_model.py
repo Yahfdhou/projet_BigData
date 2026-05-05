@@ -71,6 +71,8 @@ from pymongo import MongoClient
 
 print("✅ Imports chargés avec succès.")
 
+BALANCING_STRATEGY = os.getenv("BALANCING_STRATEGY", "undersample").strip().lower()
+
 
 # ============================================================
 # 1. SESSION SPARK
@@ -589,6 +591,8 @@ import numpy as np
 
 print("✅ Imports chargés avec succès.")
 
+BALANCING_STRATEGY = os.getenv("BALANCING_STRATEGY", "undersample").strip().lower()
+
 
 # ============================================================
 # FONCTIONS AVANCEES POUR DESEQUILIBRE SEVERE
@@ -630,6 +634,85 @@ def build_under_sampled_train_df(train_df, label_col="label", seed=42):
         print(f"   label={int(float(row[label_col]))} | count={int(row['count']):,}")
 
     return sampled_df
+
+
+def build_over_sampled_train_df(train_df, label_col="label", seed=42):
+    """
+    Sur-echantillonne les classes minoritaires jusqu'a la taille de la classe majoritaire.
+    """
+    class_counts = {
+        float(row[label_col]): int(row["count"])
+        for row in train_df.groupBy(label_col).count().collect()
+    }
+
+    if not class_counts:
+        return train_df
+
+    target_count = max(class_counts.values())
+    print("\n📈 SUR-ECHANTILLONNAGE PAR CLASSE (train):")
+
+    sampled_parts = []
+    for label in sorted(class_counts):
+        count = class_counts[label]
+        if count <= 0:
+            continue
+
+        cls_df = train_df.filter(col(label_col) == float(label))
+        if count < target_count:
+            ratio = target_count / count
+            sampled = cls_df.sample(withReplacement=True, fraction=ratio, seed=seed).limit(target_count)
+            print(f"   label={int(label)} | count={count:,} | ratio={ratio:.4f} (withReplacement)")
+        else:
+            sampled = cls_df
+            print(f"   label={int(label)} | count={count:,} | ratio=1.0000")
+
+        sampled_parts.append(sampled)
+
+    balanced_df = sampled_parts[0]
+    for part in sampled_parts[1:]:
+        balanced_df = balanced_df.unionByName(part)
+
+    balanced_df.cache()
+    balanced_counts = balanced_df.groupBy(label_col).count().orderBy(label_col).collect()
+    print("✅ Répartition après sur-échantillonnage :")
+    for row in balanced_counts:
+        print(f"   label={int(float(row[label_col]))} | count={int(row['count']):,}")
+
+    return balanced_df
+
+
+def clean_numeric_columns(df):
+    """
+    Nettoie les colonnes numeriques de helpfulness et borne le ratio entre 0 et 1.
+    """
+    return (
+        df.withColumn(
+            "HelpfulnessNumerator",
+            when(col("HelpfulnessNumerator").isNull(), 0)
+            .when(col("HelpfulnessNumerator") < 0, 0)
+            .otherwise(col("HelpfulnessNumerator"))
+            .cast("double")
+        )
+        .withColumn(
+            "HelpfulnessDenominator",
+            when(col("HelpfulnessDenominator").isNull(), 0)
+            .when(col("HelpfulnessDenominator") < 0, 0)
+            .otherwise(col("HelpfulnessDenominator"))
+            .cast("double")
+        )
+        .withColumn(
+            "helpfulness_ratio",
+            when(col("HelpfulnessDenominator") == 0, 0.0)
+            .otherwise(col("HelpfulnessNumerator") / col("HelpfulnessDenominator"))
+        )
+        .withColumn(
+            "helpfulness_ratio",
+            when(col("helpfulness_ratio") > 1.0, 1.0)
+            .when(col("helpfulness_ratio") < 0.0, 0.0)
+            .otherwise(col("helpfulness_ratio"))
+            .cast("double")
+        )
+    )
 
 
 def optimize_decision_thresholds(val_preds_pd, metric_name="f1_macro"):
@@ -739,6 +822,9 @@ df = df.withColumn("label",
 
 print("Distribution des classes :")
 df.groupBy("label").count().orderBy("label").show()
+
+df = clean_numeric_columns(df)
+print("✅ Colonnes numériques nettoyées (Helpfulness + ratio borné).")
 
 
 # ============================================================
@@ -940,11 +1026,22 @@ print("✅ Pipeline TF-IDF terminé.")
 
 
 # ============================================================
-# 7.1. SOUS-ECHANTILLONNAGE DU TRAIN SET
+# 7.1. REEQUILIBRAGE DU TRAIN SET (configurable)
 # ============================================================
 
-train_feat = build_under_sampled_train_df(train_feat)
-print("✅ Sous-échantillonnage appliqué au train set.")
+if BALANCING_STRATEGY == "undersample":
+    train_feat = build_under_sampled_train_df(train_feat)
+    print("✅ Sous-échantillonnage appliqué au train set.")
+elif BALANCING_STRATEGY == "oversample":
+    train_feat = build_over_sampled_train_df(train_feat)
+    print("✅ Sur-échantillonnage appliqué au train set.")
+elif BALANCING_STRATEGY == "none":
+    print("ℹ️  Aucun rééquilibrage appliqué au train set (BALANCING_STRATEGY=none).")
+else:
+    print(f"⚠️  BALANCING_STRATEGY inconnu: {BALANCING_STRATEGY}. Fallback -> undersample")
+    train_feat = build_under_sampled_train_df(train_feat)
+    BALANCING_STRATEGY = "undersample"
+    print("✅ Sous-échantillonnage appliqué au train set.")
 
 
 # ============================================================
@@ -1056,7 +1153,7 @@ results       = {}
 trained_models = {}
 
 print("\n" + "="*70)
-print("PHASE D ENTRAINEMENT: MODELES AVANCES AVEC SOUS-ECHANTILLONNAGE")
+print(f"PHASE D ENTRAINEMENT: MODELES AVANCES AVEC {BALANCING_STRATEGY.upper()}")
 print("="*70)
 
 for name, clf in classifiers.items():
@@ -1221,7 +1318,7 @@ for name, res in results.items():
         "test_macro_f1": res["test_macro_f1"],
         "test_bal_acc":  res["test_bal_acc"],
         "is_best":       name == best_name,
-        "weights_scheme": "exponential (w_i = ratio^1.5)",
+        "balancing_strategy": BALANCING_STRATEGY,
         "trained_at":    datetime.datetime.utcnow().isoformat()
     })
 db["model_metrics"].insert_many(metrics_docs)
@@ -1266,7 +1363,7 @@ best_model_doc = {
     "test_bal_acc":  round(best_test_extra["balanced_accuracy"], 4),
     "val_macro_f1":  round(best_macro_f1, 4),
     "val_bal_acc":   round(best_bal_acc, 4),
-    "weights_scheme": "exponential (w_i = ratio^1.5)",
+    "balancing_strategy": BALANCING_STRATEGY,
     "decision_thresholds": optimal_thresholds,
     "model_path":    BEST_MODEL_PATH,
     "available_models": {
