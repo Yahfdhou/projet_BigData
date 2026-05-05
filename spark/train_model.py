@@ -993,13 +993,13 @@ print(f"Train : {train_df.count():,} | Val : {val_df.count():,} | Test : {test_d
 tok_text = RegexTokenizer(inputCol="clean_text",    outputCol="words_text",    pattern="\\W")
 sw_text  = StopWordsRemover(inputCol="words_text",  outputCol="filtered_text",
                              stopWords=list(CUSTOM_STOPWORDS))
-htf_text = HashingTF(inputCol="filtered_text",      outputCol="raw_text",      numFeatures=8000)
+htf_text = HashingTF(inputCol="filtered_text",      outputCol="raw_text",      numFeatures=1500)
 idf_text = IDF(inputCol="raw_text",                 outputCol="feat_text",     minDocFreq=5)
 
 tok_sum  = RegexTokenizer(inputCol="clean_summary", outputCol="words_sum",     pattern="\\W")
 sw_sum   = StopWordsRemover(inputCol="words_sum",   outputCol="filtered_sum",
                              stopWords=list(CUSTOM_STOPWORDS))
-htf_sum  = HashingTF(inputCol="filtered_sum",       outputCol="raw_sum",       numFeatures=3000)
+htf_sum  = HashingTF(inputCol="filtered_sum",       outputCol="raw_sum",       numFeatures=500)
 idf_sum  = IDF(inputCol="raw_sum",                  outputCol="feat_sum",      minDocFreq=3)
 
 assembler = VectorAssembler(
@@ -1077,7 +1077,7 @@ print("✅ Features standardisees.")
 pca = PCA(
     inputCol="features",
     outputCol="features_pca",
-    k=200  # Reduction a 200 dimensions (au lieu de 11000+)
+    k=100  # Reduction a 100 dimensions (au lieu de 2000+)
 )
 
 print("⏳ Ajustement et application de PCA...")
