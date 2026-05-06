@@ -1,10 +1,11 @@
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import (
     col, lower, regexp_replace, from_json, coalesce, lit,
-    length, size, split, year, month, dayofweek, to_timestamp
+    length, size, split, year, month, dayofweek, to_timestamp, udf
 )
-from pyspark.sql.types import StructType, StructField, StringType, IntegerType
+from pyspark.sql.types import StructType, StructField, StringType, IntegerType, ArrayType
 from pyspark.ml import PipelineModel
+from pyspark.ml.feature import RegexTokenizer, StopWordsRemover, NGram
 
 # ── Initialisation Spark ──────────────────────────────────────────────────────
 spark = SparkSession.builder \
@@ -68,6 +69,33 @@ def spark_clean(c):
 df_clean = df_parsed \
     .withColumn("clean_text",    coalesce(spark_clean(col("text")),    lit(""))) \
     .withColumn("clean_summary", coalesce(spark_clean(col("summary")), lit("")))
+
+# ── Tokenisation + bigrams + combined columns ───────────────────────────────
+STOP_WORDS = StopWordsRemover.loadDefaultStopWords("english")
+
+tokenizer_text = RegexTokenizer(inputCol="clean_text", outputCol="words_text", pattern="\\W")
+stopwords_text = StopWordsRemover(inputCol="words_text", outputCol="filtered_text", stopWords=STOP_WORDS)
+ngram_text = NGram(n=2, inputCol="filtered_text", outputCol="bigrams_text")
+
+tokenizer_sum = RegexTokenizer(inputCol="clean_summary", outputCol="words_sum", pattern="\\W")
+stopwords_sum = StopWordsRemover(inputCol="words_sum", outputCol="filtered_sum", stopWords=STOP_WORDS)
+ngram_sum = NGram(n=2, inputCol="filtered_sum", outputCol="bigrams_sum")
+
+
+@udf(ArrayType(StringType()))
+def concat_tokens(left_tokens, right_tokens):
+    return list(left_tokens or []) + list(right_tokens or [])
+
+
+df_clean = tokenizer_text.transform(df_clean)
+df_clean = stopwords_text.transform(df_clean)
+df_clean = ngram_text.transform(df_clean)
+df_clean = tokenizer_sum.transform(df_clean)
+df_clean = stopwords_sum.transform(df_clean)
+df_clean = ngram_sum.transform(df_clean)
+df_clean = df_clean \
+    .withColumn("combined_text", concat_tokens(col("filtered_text"), col("bigrams_text"))) \
+    .withColumn("combined_sum",  concat_tokens(col("filtered_sum"),  col("bigrams_sum")))
 
 # ── Features numériques (requises par le VectorAssembler du modèle) ───────────
 df_clean = df_clean \
