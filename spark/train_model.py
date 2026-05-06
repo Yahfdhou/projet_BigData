@@ -54,6 +54,7 @@ from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.functions import col, when, udf, coalesce
 from pyspark.sql.types import StringType, DoubleType
+from pyspark.storagelevel import StorageLevel
 
 from pyspark.ml import Pipeline, PipelineModel
 from pyspark.ml.feature import (
@@ -72,6 +73,46 @@ import numpy as np
 print("✅ Imports chargés avec succès.")
 
 BALANCING_STRATEGY = os.getenv("BALANCING_STRATEGY", "undersample").strip().lower()
+
+
+# Keep split ratios configurable while preserving robust default behavior.
+TRAIN_RATIO = float(os.getenv("TRAIN_RATIO", "0.80"))
+VAL_RATIO = float(os.getenv("VAL_RATIO", "0.10"))
+TEST_RATIO = float(os.getenv("TEST_RATIO", "0.10"))
+
+
+def _normalize_split_ratios(train_ratio, val_ratio, test_ratio):
+    total = train_ratio + val_ratio + test_ratio
+    if total <= 0:
+        return 0.80, 0.10, 0.10
+    return train_ratio / total, val_ratio / total, test_ratio / total
+
+
+def stratified_train_val_test_split(df, label_col="label", seed=42):
+    """
+    Realise un split stratifié par classe pour stabiliser les métriques
+    sur classes minoritaires (notamment NEUTRAL).
+    """
+    tr, vr, ter = _normalize_split_ratios(TRAIN_RATIO, VAL_RATIO, TEST_RATIO)
+
+    labels = [float(r[label_col]) for r in df.select(label_col).distinct().collect()]
+    train_parts, val_parts, test_parts = [], [], []
+
+    for idx, label in enumerate(sorted(labels)):
+        subset = df.filter(col(label_col) == label)
+        part_seed = seed + (idx * 997)
+        part_train, part_val, part_test = subset.randomSplit([tr, vr, ter], seed=part_seed)
+        train_parts.append(part_train)
+        val_parts.append(part_val)
+        test_parts.append(part_test)
+
+    def _union_all(parts):
+        out = parts[0]
+        for part in parts[1:]:
+            out = out.unionByName(part)
+        return out
+
+    return _union_all(train_parts), _union_all(val_parts), _union_all(test_parts)
 
 
 # ============================================================
@@ -447,12 +488,6 @@ print(f"✅ Nettoyage terminé. Lignes après nettoyage : {df.count():,}")
 # 5. FEATURES NUMÉRIQUES
 # ============================================================
 
-df = df.withColumn("helpfulness_ratio",
-    when(col("HelpfulnessDenominator") > 0,
-         col("HelpfulnessNumerator") / col("HelpfulnessDenominator"))
-    .otherwise(0.0)
-)
-
 df = df.withColumn("review_time", col("Time").cast("timestamp"))
 df = df.withColumn("year",        F.year("review_time"))
 df = df.withColumn("month",       F.month("review_time"))
@@ -478,15 +513,14 @@ print("✅ Features numériques créées.")
 
 
 # ============================================================
-# 6. SPLIT TRAIN / VAL / TEST
+# 6. SPLIT TRAIN / VAL / TEST (STRATIFIE)
 # ============================================================
 
-train_df, temp_df = df.randomSplit([0.80, 0.20], seed=42)
-val_df,   test_df = temp_df.randomSplit([0.50, 0.50], seed=42)
+train_df, val_df, test_df = stratified_train_val_test_split(df, label_col="label", seed=42)
 
-train_df.cache()
-val_df.cache()
-test_df.cache()
+train_df = train_df.persist(StorageLevel.MEMORY_AND_DISK)
+val_df = val_df.persist(StorageLevel.MEMORY_AND_DISK)
+test_df = test_df.persist(StorageLevel.MEMORY_AND_DISK)
 
 print(f"Train : {train_df.count():,} | Val : {val_df.count():,} | Test : {test_df.count():,}")
 
@@ -577,6 +611,10 @@ test_feat  = scaler_model.transform(test_feat)
 train_feat = train_feat.drop("features").withColumnRenamed("features_scaled", "features")
 val_feat   = val_feat.drop("features").withColumnRenamed("features_scaled", "features")
 test_feat  = test_feat.drop("features").withColumnRenamed("features_scaled", "features")
+
+train_feat = train_feat.persist(StorageLevel.MEMORY_AND_DISK)
+val_feat = val_feat.persist(StorageLevel.MEMORY_AND_DISK)
+test_feat = test_feat.persist(StorageLevel.MEMORY_AND_DISK)
 
 print("✅ Features standardisees.")
 
@@ -686,6 +724,10 @@ test_feat_weighted = test_feat.withColumn(
     .otherwise(class_weights[2.0])
 )
 
+train_feat_weighted = train_feat_weighted.persist(StorageLevel.MEMORY_AND_DISK)
+val_feat_weighted = val_feat_weighted.persist(StorageLevel.MEMORY_AND_DISK)
+test_feat_weighted = test_feat_weighted.persist(StorageLevel.MEMORY_AND_DISK)
+
 lr_advanced = LogisticRegression(
     featuresCol="features",
     labelCol="label",
@@ -752,6 +794,8 @@ for name, clf in classifiers.items():
 
     val_preds_raw  = trained.transform(val_data)
     test_preds_raw = trained.transform(test_data)
+    val_preds_raw = val_preds_raw.persist(StorageLevel.MEMORY_AND_DISK)
+    test_preds_raw = test_preds_raw.persist(StorageLevel.MEMORY_AND_DISK)
 
     # Optimiser les thresholds pour chaque modele a partir de la validation.
     optimal_thresholds = optimize_decision_thresholds(val_preds_raw)
@@ -781,6 +825,9 @@ for name, clf in classifiers.items():
     print(f"📊 {name}")
     print(f"    Val  Accuracy : {val_acc:.4f}  |  Macro-F1 : {val_extra['macro_f1']:.4f}  |  Balanced-Acc : {val_extra['balanced_accuracy']:.4f}")
     print(f"    Test Accuracy : {test_acc:.4f}  |  Macro-F1 : {test_extra['macro_f1']:.4f}  |  Balanced-Acc : {test_extra['balanced_accuracy']:.4f}")
+
+    val_preds_raw.unpersist()
+    test_preds_raw.unpersist()
     
     # CRITERE DE SELECTION ROBUSTE:
     # 1) Meilleur Val Macro-F1 (equitable pour minorites)
@@ -982,6 +1029,12 @@ client.close()
 train_df.unpersist()
 val_df.unpersist()
 test_df.unpersist()
+train_feat.unpersist()
+val_feat.unpersist()
+test_feat.unpersist()
+train_feat_weighted.unpersist()
+val_feat_weighted.unpersist()
+test_feat_weighted.unpersist()
 
 spark.stop()
 print("\n" + "="*70)
