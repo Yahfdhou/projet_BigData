@@ -555,8 +555,7 @@ assembler = VectorAssembler(
 # on utilise un pipeline avec une étape de transformation intermédiaire via withColumn
 # Solution : on fait la combinaison AVANT le pipeline via une UDF dans le DataFrame
 
-def add_combined_tokens(df):
-    """Ajoute les colonnes combined_text et combined_sum (unigrams + bigrams)."""
+def build_token_prep_pipeline():
     tok_text_model   = RegexTokenizer(inputCol="clean_text",    outputCol="words_text",    pattern="\\W")
     sw_text_model    = StopWordsRemover(inputCol="words_text",  outputCol="filtered_text", stopWords=list(CUSTOM_STOPWORDS))
     ngram_text_model = NGram(n=2, inputCol="filtered_text", outputCol="bigrams_text")
@@ -565,29 +564,29 @@ def add_combined_tokens(df):
     sw_sum_model     = StopWordsRemover(inputCol="words_sum",   outputCol="filtered_sum",  stopWords=list(CUSTOM_STOPWORDS))
     ngram_sum_model  = NGram(n=2, inputCol="filtered_sum",  outputCol="bigrams_sum")
 
-    prep_pipeline = Pipeline(stages=[
+    return Pipeline(stages=[
         tok_text_model, sw_text_model, ngram_text_model,
         tok_sum_model,  sw_sum_model,  ngram_sum_model
     ])
-    prep_model = prep_pipeline.fit(df)
+
+
+def add_combined_tokens(df, prep_model):
+    """Ajoute les colonnes combined_text et combined_sum (unigrams + bigrams)."""
     df = prep_model.transform(df)
 
     # Combine unigrams + bigrams en une seule colonne
     df = df.withColumn("combined_text", concat_tokens(col("filtered_text"), col("bigrams_text")))
     df = df.withColumn("combined_sum",  concat_tokens(col("filtered_sum"),  col("bigrams_sum")))
-    return df, prep_model
+    return df
 
 
 print("⏳ Préparation des tokens (unigrams + bigrams)...")
-train_df, prep_model = add_combined_tokens(train_df)
-val_df,   _          = add_combined_tokens(val_df)
-test_df,  _          = add_combined_tokens(test_df)
+prep_pipeline = build_token_prep_pipeline()
+prep_model = prep_pipeline.fit(train_df)
 
-# Re-appliquer le prep_model sur val/test pour cohérence
-val_df  = prep_model.transform(val_df.drop("words_text","filtered_text","bigrams_text",
-                                            "words_sum","filtered_sum","bigrams_sum")) \
-          if False else val_df   # déjà fait ci-dessus
-test_df = test_df
+train_df = add_combined_tokens(train_df, prep_model)
+val_df   = add_combined_tokens(val_df, prep_model)
+test_df  = add_combined_tokens(test_df, prep_model)
 
 print("✅ Tokens combinés (unigrams + bigrams) créés.")
 
