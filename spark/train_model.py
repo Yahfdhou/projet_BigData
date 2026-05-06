@@ -1069,33 +1069,9 @@ test_feat  = test_feat.drop("features").withColumnRenamed("features_scaled", "fe
 
 print("✅ Features standardisees.")
 
-
-# ============================================================
-# 7.2. APPLICATION DE PCA (Reduction de dimensionalite)
-# ============================================================
-
-# Sampling pour PCA afin d'économiser la mémoire
-pca_sample_fraction = min(0.5, 100000 / train_feat.count())
-train_feat_pca = train_feat.sample(fraction=pca_sample_fraction, seed=42)
-
-pca = PCA(
-    inputCol="features",
-    outputCol="features_pca",
-    k=100  # Reduction a 100 dimensions
-)
-
-print(f"⏳ Ajustement PCA sur {train_feat_pca.count()} échantillons (fraction: {pca_sample_fraction:.1%})...")
-pca_model = pca.fit(train_feat_pca)
-train_feat = pca_model.transform(train_feat)
-val_feat   = pca_model.transform(val_feat)
-test_feat  = pca_model.transform(test_feat)
-
-# Renommer la colonne PCA en "features" pour garder la compatibilite avec les modeles
-train_feat = train_feat.drop("features").withColumnRenamed("features_pca", "features")
-val_feat   = val_feat.drop("features").withColumnRenamed("features_pca", "features")
-test_feat  = test_feat.drop("features").withColumnRenamed("features_pca", "features")
-
-print(f"✅ PCA appliquée : réduction des features à 200 dimensions.")
+# NOTE: PCA centering causes negative values incompatible with NaiveBayes.
+# We use 1100+ features directly which is still reasonable after HashingTF reduction.
+# This allows both LogisticRegression and NaiveBayes to work properly.
 
 
 # ============================================================
@@ -1148,43 +1124,83 @@ print("✅ Fonction de metriques robustes chargee.")
 
 
 # ============================================================
+# 8. CALCUL DES POIDS DE CLASSES (Class Weights)
+# ============================================================
+
+# Calculer les poids inversement proportionnels à la fréquence des classes
+class_counts_dict = {
+    float(row["label"]): int(row["count"])
+    for row in train_feat.groupBy("label").count().collect()
+}
+total_samples = sum(class_counts_dict.values())
+num_classes = len(class_counts_dict)
+
+class_weights = {}
+for label, count in sorted(class_counts_dict.items()):
+    weight = total_samples / (num_classes * count)
+    class_weights[label] = weight
+    print(f"   Classe {int(label)}: count={count:,} → weight={weight:.4f}")
+
+print(f"\n📊 Poids des classes (total={total_samples:,}, classes={num_classes}):")
+for label in sorted(class_weights.keys()):
+    print(f"   label={int(label)}: {class_weights[label]:.4f}")
+
+
+# ============================================================
 # 8. ENTRAÎNEMENT DES MODELES AVANCES
 # ============================================================
 
-# MODELE 1: LOGISTIC REGRESSION AMELIOREE
+# MODELE 1: LOGISTIC REGRESSION AMELIOREE AVEC CLASS WEIGHTS
 # Parametres tuned apres experimentation pour classes desequilibrees:
 # - regParam petit: permet au poids de dominer
 # - maxIter haut: convergence complete
 # - elasticNetParam=0: L2 regularization (plus stable que L1 pour multiclass)
+# - weightCol: applique les poids par instance
+from pyspark.sql.functions import col, when
+
+# Ajouter la colonne de poids au dataframe
+train_feat_weighted = train_feat.withColumn(
+    "weight",
+    when(col("label") == 0.0, class_weights[0.0])
+    .when(col("label") == 1.0, class_weights[1.0])
+    .otherwise(class_weights[2.0])
+)
+val_feat_weighted = val_feat.withColumn(
+    "weight",
+    when(col("label") == 0.0, class_weights[0.0])
+    .when(col("label") == 1.0, class_weights[1.0])
+    .otherwise(class_weights[2.0])
+)
+test_feat_weighted = test_feat.withColumn(
+    "weight",
+    when(col("label") == 0.0, class_weights[0.0])
+    .when(col("label") == 1.0, class_weights[1.0])
+    .otherwise(class_weights[2.0])
+)
+
 lr_advanced = LogisticRegression(
     featuresCol="features",
     labelCol="label",
-    maxIter=2000,              # Augmente pour convergence
-    regParam=0.001,            # Tres petit (laisse les features dominer)
-    elasticNetParam=0.0,       # L2 regularization
+    weightCol="weight",           # ✅ Appliquer les poids de classes
+    maxIter=2000,                 # Augmente pour convergence
+    regParam=0.001,               # Tres petit (laisse les features dominer)
+    elasticNetParam=0.0,          # L2 regularization
     family="multinomial",
-    standardization=True       # Normalise les features
+    standardization=True          # Normalise les features
 )
 
-# MODELE 2: DECISION TREE CLASSIFIER
-# Plus interpretable, mais souvent plus sensible au sur-apprentissage.
-dt = DecisionTreeClassifier(
+# MODELE 2: NAIVE BAYES CLASSIFIER
+# Works well with non-negative features from TF-IDF (no PCA which would introduce negative values)
+nb = NaiveBayes(
     featuresCol="features",
     labelCol="label",
-    seed=42,
-    maxDepth=12,
-    maxBins=64,
-    minInstancesPerNode=20,
-    minInfoGain=1e-4
+    modelType="multinomial",
+    smoothing=1.0
 )
 
-# NOTE: NaiveBayes requires non-negative features and is incompatible with 
-# PCA + StandardScaler (which produces negative/centered values).
-# Using LogisticRegression and DecisionTree instead.
-
 classifiers = {
-    "LogisticRegression_Advanced": lr_advanced,
-    "DecisionTree": dt
+    "LogisticRegression_Weighted": lr_advanced,
+    "NaiveBayes": nb
 }
 
 optimal_thresholds = optimize_decision_thresholds(None)
@@ -1211,11 +1227,23 @@ print("="*70)
 
 for name, clf in classifiers.items():
     print(f"\n⏳ Entrainement : {name}")
-    trained = clf.fit(train_feat)
+    
+    # Utiliser les données pondérées pour LogisticRegression
+    if name == "LogisticRegression_Weighted":
+        trained = clf.fit(train_feat_weighted)
+        train_data = train_feat_weighted
+        val_data = val_feat_weighted
+        test_data = test_feat_weighted
+    else:
+        trained = clf.fit(train_feat)
+        train_data = train_feat
+        val_data = val_feat
+        test_data = test_feat
+    
     trained_models[name] = trained
 
-    val_preds_raw  = trained.transform(val_feat)
-    test_preds_raw = trained.transform(test_feat)
+    val_preds_raw  = trained.transform(val_data)
+    test_preds_raw = trained.transform(test_data)
     val_preds  = apply_thresholds_to_predictions(val_preds_raw, optimal_thresholds)
     test_preds = apply_thresholds_to_predictions(test_preds_raw, optimal_thresholds)
 
