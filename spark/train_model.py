@@ -1166,16 +1166,7 @@ lr_advanced = LogisticRegression(
     standardization=True       # Normalise les features
 )
 
-# MODELE 2: NAIVE BAYES CLASSIFIER
-# Adapté aux features non négatives produites par TF-IDF + standardisation sans centrage.
-nb = NaiveBayes(
-    featuresCol="features",
-    labelCol="label",
-    modelType="multinomial",
-    smoothing=1.0
-)
-
-# MODELE 3: DECISION TREE CLASSIFIER
+# MODELE 2: DECISION TREE CLASSIFIER
 # Plus interpretable, mais souvent plus sensible au sur-apprentissage.
 dt = DecisionTreeClassifier(
     featuresCol="features",
@@ -1187,9 +1178,12 @@ dt = DecisionTreeClassifier(
     minInfoGain=1e-4
 )
 
+# NOTE: NaiveBayes requires non-negative features and is incompatible with 
+# PCA + StandardScaler (which produces negative/centered values).
+# Using LogisticRegression and DecisionTree instead.
+
 classifiers = {
     "LogisticRegression_Advanced": lr_advanced,
-    "NaiveBayes": nb,
     "DecisionTree": dt
 }
 
