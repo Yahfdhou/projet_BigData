@@ -79,6 +79,7 @@ BALANCING_STRATEGY = os.getenv("BALANCING_STRATEGY", "undersample").strip().lowe
 TRAIN_RATIO = float(os.getenv("TRAIN_RATIO", "0.80"))
 VAL_RATIO = float(os.getenv("VAL_RATIO", "0.10"))
 TEST_RATIO = float(os.getenv("TEST_RATIO", "0.10"))
+MAX_THRESHOLD_OPT_ROWS = int(os.getenv("MAX_THRESHOLD_OPT_ROWS", "12000"))
 
 
 def _normalize_split_ratios(train_ratio, val_ratio, test_ratio):
@@ -243,7 +244,13 @@ def optimize_decision_thresholds(val_preds_df):
     """
     print("\n🎯 OPTIMISATION DES DECISION THRESHOLDS (validation):")
 
-    rows = val_preds_df.select("label", "probability").collect()
+    small_df = build_threshold_optimization_sample(
+        val_preds_df,
+        label_col="label",
+        max_rows=MAX_THRESHOLD_OPT_ROWS,
+        seed=42
+    )
+    rows = small_df.select("label", "probability").collect()
     if not rows:
         fallback = {0: 1.0, 1: 1.0, 2: 1.0}
         print("   ⚠️ Validation vide, thresholds par défaut utilisés.")
@@ -289,6 +296,31 @@ def optimize_decision_thresholds(val_preds_df):
     return best_thresholds
 
 
+def build_threshold_optimization_sample(pred_df, label_col="label", max_rows=12000, seed=42):
+    """
+    Reduit la taille utilisee pour l'optimisation des thresholds afin d'eviter
+    les collect() massifs qui provoquent des OOM.
+    """
+    class_counts = {
+        float(row[label_col]): int(row["count"])
+        for row in pred_df.groupBy(label_col).count().collect()
+    }
+    total = sum(class_counts.values())
+
+    if total <= 0 or total <= max_rows:
+        return pred_df
+
+    fraction = max_rows / float(total)
+    fractions = {label: min(1.0, fraction) for label in class_counts.keys()}
+    sampled = pred_df.sampleBy(label_col, fractions=fractions, seed=seed)
+
+    print(
+        f"   ⚙️ Threshold optimization sampling: {max_rows:,}/{total:,} "
+        f"(~{fraction:.2%})"
+    )
+    return sampled
+
+
 def apply_thresholds_to_predictions(pred_df, thresholds, output_col="prediction_adj"):
     """
     Applique un ajustement de decision base sur les probabilites:
@@ -331,9 +363,9 @@ def apply_thresholds_to_predictions(pred_df, thresholds, output_col="prediction_
 spark = SparkSession.builder \
     .appName("AmazonReviews_SentimentAnalysis") \
     .master("local[*]") \
-    .config("spark.driver.memory", "4g") \
-    .config("spark.executor.memory", "2g") \
-    .config("spark.sql.shuffle.partitions", "8") \
+    .config("spark.driver.memory", os.getenv("SPARK_DRIVER_MEMORY", "6g")) \
+    .config("spark.executor.memory", os.getenv("SPARK_EXECUTOR_MEMORY", "4g")) \
+    .config("spark.sql.shuffle.partitions", os.getenv("SPARK_SHUFFLE_PARTITIONS", "16")) \
     .config("spark.sql.legacy.timeParserPolicy", "LEGACY") \
     .getOrCreate()
 
@@ -519,8 +551,6 @@ print("✅ Features numériques créées.")
 train_df, val_df, test_df = stratified_train_val_test_split(df, label_col="label", seed=42)
 
 train_df = train_df.persist(StorageLevel.MEMORY_AND_DISK)
-val_df = val_df.persist(StorageLevel.MEMORY_AND_DISK)
-test_df = test_df.persist(StorageLevel.MEMORY_AND_DISK)
 
 print(f"Train : {train_df.count():,} | Val : {val_df.count():,} | Test : {test_df.count():,}")
 
@@ -538,13 +568,13 @@ raw_train_class_counts = {
 tok_text = RegexTokenizer(inputCol="clean_text",    outputCol="words_text",    pattern="\\W")
 sw_text  = StopWordsRemover(inputCol="words_text",  outputCol="filtered_text",
                              stopWords=list(CUSTOM_STOPWORDS))
-htf_text = HashingTF(inputCol="filtered_text",      outputCol="raw_text",      numFeatures=800)
+htf_text = HashingTF(inputCol="filtered_text",      outputCol="raw_text",      numFeatures=600)
 idf_text = IDF(inputCol="raw_text",                 outputCol="feat_text",     minDocFreq=5)
 
 tok_sum  = RegexTokenizer(inputCol="clean_summary", outputCol="words_sum",     pattern="\\W")
 sw_sum   = StopWordsRemover(inputCol="words_sum",   outputCol="filtered_sum",
                              stopWords=list(CUSTOM_STOPWORDS))
-htf_sum  = HashingTF(inputCol="filtered_sum",       outputCol="raw_sum",       numFeatures=300)
+htf_sum  = HashingTF(inputCol="filtered_sum",       outputCol="raw_sum",       numFeatures=200)
 idf_sum  = IDF(inputCol="raw_sum",                  outputCol="feat_sum",      minDocFreq=3)
 
 assembler = VectorAssembler(
@@ -613,8 +643,6 @@ val_feat   = val_feat.drop("features").withColumnRenamed("features_scaled", "fea
 test_feat  = test_feat.drop("features").withColumnRenamed("features_scaled", "features")
 
 train_feat = train_feat.persist(StorageLevel.MEMORY_AND_DISK)
-val_feat = val_feat.persist(StorageLevel.MEMORY_AND_DISK)
-test_feat = test_feat.persist(StorageLevel.MEMORY_AND_DISK)
 
 print("✅ Features standardisees.")
 
@@ -725,8 +753,6 @@ test_feat_weighted = test_feat.withColumn(
 )
 
 train_feat_weighted = train_feat_weighted.persist(StorageLevel.MEMORY_AND_DISK)
-val_feat_weighted = val_feat_weighted.persist(StorageLevel.MEMORY_AND_DISK)
-test_feat_weighted = test_feat_weighted.persist(StorageLevel.MEMORY_AND_DISK)
 
 lr_advanced = LogisticRegression(
     featuresCol="features",
@@ -794,8 +820,6 @@ for name, clf in classifiers.items():
 
     val_preds_raw  = trained.transform(val_data)
     test_preds_raw = trained.transform(test_data)
-    val_preds_raw = val_preds_raw.persist(StorageLevel.MEMORY_AND_DISK)
-    test_preds_raw = test_preds_raw.persist(StorageLevel.MEMORY_AND_DISK)
 
     # Optimiser les thresholds pour chaque modele a partir de la validation.
     optimal_thresholds = optimize_decision_thresholds(val_preds_raw)
@@ -826,9 +850,6 @@ for name, clf in classifiers.items():
     print(f"    Val  Accuracy : {val_acc:.4f}  |  Macro-F1 : {val_extra['macro_f1']:.4f}  |  Balanced-Acc : {val_extra['balanced_accuracy']:.4f}")
     print(f"    Test Accuracy : {test_acc:.4f}  |  Macro-F1 : {test_extra['macro_f1']:.4f}  |  Balanced-Acc : {test_extra['balanced_accuracy']:.4f}")
 
-    val_preds_raw.unpersist()
-    test_preds_raw.unpersist()
-    
     # CRITERE DE SELECTION ROBUSTE:
     # 1) Meilleur Val Macro-F1 (equitable pour minorites)
     # 2) Tie-break: meilleur Val Balanced-Acc
@@ -1027,14 +1048,8 @@ client.close()
 # ============================================================
 
 train_df.unpersist()
-val_df.unpersist()
-test_df.unpersist()
 train_feat.unpersist()
-val_feat.unpersist()
-test_feat.unpersist()
 train_feat_weighted.unpersist()
-val_feat_weighted.unpersist()
-test_feat_weighted.unpersist()
 
 spark.stop()
 print("\n" + "="*70)
