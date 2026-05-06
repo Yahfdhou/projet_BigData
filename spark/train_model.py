@@ -1171,7 +1171,6 @@ lr_advanced = LogisticRegression(
 nb = NaiveBayes(
     featuresCol="features",
     labelCol="label",
-    seed=42,
     modelType="multinomial",
     smoothing=1.0
 )
