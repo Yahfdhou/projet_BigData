@@ -993,13 +993,13 @@ print(f"Train : {train_df.count():,} | Val : {val_df.count():,} | Test : {test_d
 tok_text = RegexTokenizer(inputCol="clean_text",    outputCol="words_text",    pattern="\\W")
 sw_text  = StopWordsRemover(inputCol="words_text",  outputCol="filtered_text",
                              stopWords=list(CUSTOM_STOPWORDS))
-htf_text = HashingTF(inputCol="filtered_text",      outputCol="raw_text",      numFeatures=1500)
+htf_text = HashingTF(inputCol="filtered_text",      outputCol="raw_text",      numFeatures=800)
 idf_text = IDF(inputCol="raw_text",                 outputCol="feat_text",     minDocFreq=5)
 
 tok_sum  = RegexTokenizer(inputCol="clean_summary", outputCol="words_sum",     pattern="\\W")
 sw_sum   = StopWordsRemover(inputCol="words_sum",   outputCol="filtered_sum",
                              stopWords=list(CUSTOM_STOPWORDS))
-htf_sum  = HashingTF(inputCol="filtered_sum",       outputCol="raw_sum",       numFeatures=500)
+htf_sum  = HashingTF(inputCol="filtered_sum",       outputCol="raw_sum",       numFeatures=300)
 idf_sum  = IDF(inputCol="raw_sum",                  outputCol="feat_sum",      minDocFreq=3)
 
 assembler = VectorAssembler(
@@ -1074,14 +1074,18 @@ print("✅ Features standardisees.")
 # 7.2. APPLICATION DE PCA (Reduction de dimensionalite)
 # ============================================================
 
+# Sampling pour PCA afin d'économiser la mémoire
+pca_sample_fraction = min(0.5, 100000 / train_feat.count())
+train_feat_pca = train_feat.sample(fraction=pca_sample_fraction, seed=42)
+
 pca = PCA(
     inputCol="features",
     outputCol="features_pca",
-    k=100  # Reduction a 100 dimensions (au lieu de 2000+)
+    k=100  # Reduction a 100 dimensions
 )
 
-print("⏳ Ajustement et application de PCA...")
-pca_model = pca.fit(train_feat)
+print(f"⏳ Ajustement PCA sur {train_feat_pca.count()} échantillons (fraction: {pca_sample_fraction:.1%})...")
+pca_model = pca.fit(train_feat_pca)
 train_feat = pca_model.transform(train_feat)
 val_feat   = pca_model.transform(val_feat)
 test_feat  = pca_model.transform(test_feat)
