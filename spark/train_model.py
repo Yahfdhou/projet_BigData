@@ -470,9 +470,9 @@ df = df.withColumn("word_count",     F.size(F.split(col("Text"), " ")))
 # ✅ AMELIORATION 2 : features textuelles supplémentaires
 #    Ces features aident à distinguer NEUTRAL (souvent texte modéré)
 df = df.withColumn("exclamation_count",
-    F.size(F.split(col("Text"), "!")) - 1)           # enthousiasme → POSITIVE
+    F.length(col("Text")) - F.length(F.regexp_replace(col("Text"), r"!", "")))           # enthousiasme → POSITIVE
 df = df.withColumn("question_count",
-    F.size(F.split(col("Text"), "?")) - 1)            # hésitation → NEUTRAL/NEGATIVE
+    F.length(col("Text")) - F.length(F.regexp_replace(col("Text"), r"\\?", "")))            # hésitation → NEUTRAL/NEGATIVE
 df = df.withColumn("upper_ratio",
     F.length(F.regexp_replace(col("Text"), "[^A-Z]", "")) /
     (F.length(col("Text")) + F.lit(1)))               # MAJUSCULES → sentiment fort
