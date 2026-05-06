@@ -168,6 +168,22 @@ _spark_session = None
 _model_cache = {}
 _spark_lock = threading.Lock()
 
+NEGATION_WORDS = {
+    'not', 'no', 'never', 'neither', 'nor', 'none',
+    "dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "werent",
+    "cant", "cannot", "couldnt", "wont", "wouldnt", "shouldnt",
+    "havent", "hasnt", "hadnt", "mustnt", "mightn", "neednt",
+    'ain', 'aren', 'couldn', 'didn', 'doesn', 'hadn', 'hasn',
+    'haven', 'isn', 'mightn', 'mustn', 'needn', 'shan', 'shouldn',
+    'wasn', 'weren', 'won', 'wouldn'
+}
+
+
+def _get_custom_stopwords():
+    from pyspark.ml.feature import StopWordsRemover
+
+    return list(set(StopWordsRemover.loadDefaultStopWords("english")) - NEGATION_WORDS)
+
 
 def _clean_for_inference(text: str) -> str:
     """Lightweight cleaning aligned with training expectations."""
@@ -219,9 +235,9 @@ def _load_pipeline_model(model_name: str):
     return model
 
 
-def _predict_with_selected_model(text: str, summary: str, model_name: str):
-    spark = _get_spark_session()
-    model = _load_pipeline_model(model_name)
+def _prepare_inference_frame(spark, text: str, summary: str):
+    from pyspark.ml.feature import NGram, RegexTokenizer, StopWordsRemover
+    from pyspark.sql import functions as F
 
     clean_text = _clean_for_inference(text)
     clean_summary = _clean_for_inference(summary)
@@ -247,9 +263,40 @@ def _predict_with_selected_model(text: str, summary: str, model_name: str):
         "text_length": float(len(text)),
         "summary_length": float(len(summary)),
         "word_count": float(len(text.split())),
+        "exclamation_count": float(text.count("!")),
+        "question_count": float(text.count("?")),
+        "upper_ratio": float(sum(1 for ch in text if ch.isupper()) / (len(text) + 1)),
     }
 
     input_df = spark.createDataFrame([row])
+
+    stopwords = _get_custom_stopwords()
+    tok_text = RegexTokenizer(inputCol="clean_text", outputCol="words_text", pattern="\\W")
+    sw_text = StopWordsRemover(inputCol="words_text", outputCol="filtered_text", stopWords=stopwords)
+    ngram_text = NGram(n=2, inputCol="filtered_text", outputCol="bigrams_text")
+
+    tok_sum = RegexTokenizer(inputCol="clean_summary", outputCol="words_sum", pattern="\\W")
+    sw_sum = StopWordsRemover(inputCol="words_sum", outputCol="filtered_sum", stopWords=stopwords)
+    ngram_sum = NGram(n=2, inputCol="filtered_sum", outputCol="bigrams_sum")
+
+    prepared_df = tok_text.transform(input_df)
+    prepared_df = sw_text.transform(prepared_df)
+    prepared_df = ngram_text.transform(prepared_df)
+    prepared_df = tok_sum.transform(prepared_df)
+    prepared_df = sw_sum.transform(prepared_df)
+    prepared_df = ngram_sum.transform(prepared_df)
+
+    prepared_df = prepared_df.withColumn("combined_text", F.concat(F.col("filtered_text"), F.col("bigrams_text")))
+    prepared_df = prepared_df.withColumn("combined_sum", F.concat(F.col("filtered_sum"), F.col("bigrams_sum")))
+
+    return prepared_df
+
+
+def _predict_with_selected_model(text: str, summary: str, model_name: str):
+    spark = _get_spark_session()
+    model = _load_pipeline_model(model_name)
+
+    input_df = _prepare_inference_frame(spark, text, summary)
     pred_df = model.transform(input_df)
     pred_row = pred_df.select("prediction", "probability", "rawPrediction").collect()[0]
 
