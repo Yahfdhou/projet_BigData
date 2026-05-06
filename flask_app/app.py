@@ -163,7 +163,7 @@ def require_access_token(view_function):
 
 # ── Spark model inference runtime ─────────────────────────────────────────────
 SPARK_MODELS_ROOT = "/models/trained_pipelines"
-SUPPORTED_MODELS = ["LogisticRegression", "LinearSVC_OvR"]
+SUPPORTED_MODELS = ["LogisticRegression_Weighted", "NaiveBayes"]
 _spark_session = None
 _model_cache = {}
 _spark_lock = threading.Lock()
@@ -204,7 +204,7 @@ def _resolve_model_name(requested_model: str) -> str:
     best_name = best.get("model_name")
     if best_name in SUPPORTED_MODELS:
         return best_name
-    return "LogisticRegression"
+    return "LogisticRegression_Weighted"
 
 
 def _load_pipeline_model(model_name: str):
@@ -800,7 +800,7 @@ def predictions_sample():
 def predict():
     """
     Predict sentiment with a selected trained model.
-    Accepted model_name: LogisticRegression | LinearSVC_OvR | auto.
+    Accepted model_name: LogisticRegression_Weighted | NaiveBayes | auto.
     """
     try:
         payload = request.get_json(silent=True) or {}
