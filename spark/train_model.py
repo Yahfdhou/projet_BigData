@@ -716,31 +716,57 @@ def clean_numeric_columns(df):
     )
 
 
-def optimize_decision_thresholds(val_preds_pd, metric_name="f1_macro"):
+def optimize_decision_thresholds(val_preds_df):
     """
-    Trouve les thresholds OPTIMAUX par classe pour minimiser le biais vers positive.
-    
-    Au lieu de toujours predire argmax(probability), on peut:
-    - Augmenter le seuil pour la classe 2 (positive)
-    - Diminuer le seuil pour les classes 0, 1 (negative, neutre)
-    
-    Cela corrige naturellement l ajustement du modele sans retrainer.
+    Optimise automatiquement les thresholds par classe sur la validation
+    pour maximiser le Macro-F1.
     """
-    print("\n🎯 OPTIMISATION DES DECISION THRESHOLDS:")
-    
-    # Thresholds recommandes par experience sur classes desequilibrees
-    # Ces valeurs PENALISENT la classe dominante (positive)
-    thresholds = {
-        0: 0.25,  # negative: seuil bas (accept facile)
-        1: 0.30,  # neutre: seuil bas
-        2: 0.50   # positive: seuil haut (rejette partielle)
-    }
-    
-    print(f"   Class 0 (negative): threshold = {thresholds[0]} (bas)")
-    print(f"   Class 1 (neutre):   threshold = {thresholds[1]} (bas)")
-    print(f"   Class 2 (positive): threshold = {thresholds[2]} (ELEVE - penalise positive)")
-    
-    return thresholds
+    print("\n🎯 OPTIMISATION DES DECISION THRESHOLDS (validation):")
+
+    rows = val_preds_df.select("label", "probability").collect()
+    if not rows:
+        fallback = {0: 1.0, 1: 1.0, 2: 1.0}
+        print("   ⚠️ Validation vide, thresholds par défaut utilisés.")
+        return fallback
+
+    y_true = np.array([int(float(r["label"])) for r in rows], dtype=np.int32)
+    probs = np.array([list(r["probability"]) for r in rows], dtype=np.float64)
+
+    # Grille compacte pour limiter le cout tout en couvrant des cas utiles.
+    search_grid = [0.30, 0.50, 0.70, 0.90, 1.10]
+    eps = 1e-9
+
+    best_thresholds = {0: 1.0, 1: 1.0, 2: 1.0}
+    best_macro_f1 = -1.0
+
+    def _macro_f1_numpy(y, yhat):
+        f1_vals = []
+        for c in (0, 1, 2):
+            tp = np.sum((y == c) & (yhat == c))
+            fp = np.sum((y != c) & (yhat == c))
+            fn = np.sum((y == c) & (yhat != c))
+            prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+            rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+            f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+            f1_vals.append(f1)
+        return float(sum(f1_vals) / len(f1_vals))
+
+    for t0 in search_grid:
+        for t1 in search_grid:
+            for t2 in search_grid:
+                scaled = probs / np.array([max(t0, eps), max(t1, eps), max(t2, eps)], dtype=np.float64)
+                y_pred = np.argmax(scaled, axis=1)
+                macro_f1 = _macro_f1_numpy(y_true, y_pred)
+                if macro_f1 > best_macro_f1:
+                    best_macro_f1 = macro_f1
+                    best_thresholds = {0: float(t0), 1: float(t1), 2: float(t2)}
+
+    print(
+        f"   Best thresholds => class0={best_thresholds[0]:.2f}, "
+        f"class1={best_thresholds[1]:.2f}, class2={best_thresholds[2]:.2f}"
+    )
+    print(f"   Best validation macro-F1 (grid): {best_macro_f1:.4f}")
+    return best_thresholds
 
 
 def apply_thresholds_to_predictions(pred_df, thresholds, output_col="prediction_adj"):
@@ -985,6 +1011,12 @@ test_df.cache()
 
 print(f"Train : {train_df.count():,} | Val : {val_df.count():,} | Test : {test_df.count():,}")
 
+# Distribution originale du train (avant reequilibrage) pour class weights robustes.
+raw_train_class_counts = {
+    float(row["label"]): int(row["count"])
+    for row in train_df.groupBy("label").count().collect()
+}
+
 
 # ============================================================
 # 7. PIPELINE TF-IDF
@@ -1128,10 +1160,8 @@ print("✅ Fonction de metriques robustes chargee.")
 # ============================================================
 
 # Calculer les poids inversement proportionnels à la fréquence des classes
-class_counts_dict = {
-    float(row["label"]): int(row["count"])
-    for row in train_feat.groupBy("label").count().collect()
-}
+# en utilisant le train original (avant undersampling/oversampling).
+class_counts_dict = raw_train_class_counts
 total_samples = sum(class_counts_dict.values())
 num_classes = len(class_counts_dict)
 
@@ -1203,7 +1233,7 @@ classifiers = {
     "NaiveBayes": nb
 }
 
-optimal_thresholds = optimize_decision_thresholds(None)
+model_thresholds = {}
 
 evaluator_acc = MulticlassClassificationEvaluator(
     labelCol="label", predictionCol="prediction_adj", metricName="accuracy"
@@ -1244,6 +1274,11 @@ for name, clf in classifiers.items():
 
     val_preds_raw  = trained.transform(val_data)
     test_preds_raw = trained.transform(test_data)
+
+    # Optimiser les thresholds pour chaque modele a partir de la validation.
+    optimal_thresholds = optimize_decision_thresholds(val_preds_raw)
+    model_thresholds[name] = optimal_thresholds
+
     val_preds  = apply_thresholds_to_predictions(val_preds_raw, optimal_thresholds)
     test_preds = apply_thresholds_to_predictions(test_preds_raw, optimal_thresholds)
 
@@ -1293,7 +1328,8 @@ print("="*70)
 # 8.1. OPTIMISATION DES DECISION THRESHOLDS
 # ============================================================
 
-best_test_preds = apply_thresholds_to_predictions(best_model.transform(test_feat), optimal_thresholds)
+best_thresholds = model_thresholds.get(best_name, {0: 1.0, 1: 1.0, 2: 1.0})
+best_test_preds = apply_thresholds_to_predictions(best_model.transform(test_feat), best_thresholds)
 best_test_extra = compute_multiclass_metrics_from_confusion(best_test_preds.select("label", "prediction_adj"))
 
 
@@ -1406,7 +1442,7 @@ db["model_metrics"].insert_many(metrics_docs)
 print("✅ Métriques sauvegardées dans MongoDB (model_metrics)")
 
 final_preds_full_raw = best_full_pipeline_model.transform(test_df)
-final_preds_full = apply_thresholds_to_predictions(final_preds_full_raw, optimal_thresholds)
+final_preds_full = apply_thresholds_to_predictions(final_preds_full_raw, best_thresholds)
 
 test_sample = final_preds_full.select(
     "Id", "ProductId", "UserId", "Score",
@@ -1445,7 +1481,7 @@ best_model_doc = {
     "val_macro_f1":  round(best_macro_f1, 4),
     "val_bal_acc":   round(best_bal_acc, 4),
     "balancing_strategy": BALANCING_STRATEGY,
-    "decision_thresholds": optimal_thresholds,
+    "decision_thresholds": best_thresholds,
     "model_path":    BEST_MODEL_PATH,
     "available_models": {
         name: info["path"] for name, info in trained_full_pipelines.items()
