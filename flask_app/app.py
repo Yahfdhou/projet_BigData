@@ -795,6 +795,8 @@ def predictions_sample():
 
 
 # ── API : التنبؤ باستخدام نموذج محدد ────────────────────────────────────────
+@app.route('/predict', methods=['POST'])
+@app.route('/predict/', methods=['POST'])
 @app.route('/api/predict/spark', methods=['POST'])
 @app.route('/api/predict', methods=['POST'])
 def predict():
