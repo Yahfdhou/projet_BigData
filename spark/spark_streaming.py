@@ -107,9 +107,15 @@ df_clean = df_clean \
     .withColumn("text_length",       length(col("text")).cast("double")) \
     .withColumn("summary_length",    length(col("summary")).cast("double")) \
     .withColumn("word_count",        size(split(col("text"), " ")).cast("double")) \
+    .withColumn("exclamation_count",  (length(col("text")) - length(regexp_replace(col("text"), "!", ""))).cast("double")) \
+    .withColumn("question_count",     (length(col("text")) - length(regexp_replace(col("text"), r"\\?", ""))).cast("double")) \
+    .withColumn("upper_ratio",        (
+        length(regexp_replace(col("text"), "[^A-Z]", "")) / (length(col("text")) + lit(1))
+    ).cast("double")) \
     .fillna({
         "year": 0.0, "month": 0.0, "dayofweek": 0.0,
-        "text_length": 0.0, "summary_length": 0.0, "word_count": 0.0
+        "text_length": 0.0, "summary_length": 0.0, "word_count": 0.0,
+        "exclamation_count": 0.0, "question_count": 0.0, "upper_ratio": 0.0
     })
 
 # ── Prédiction ────────────────────────────────────────────────────────────────
